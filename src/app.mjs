@@ -77,6 +77,19 @@ export function roomNamedBy(room, h) {
   return Boolean(net) && room === `${roomPrefix(net)}_${sha256hex(`dti-room|${net}|${h.authPub}|${h.group}|${h.groupAt}`).slice(0, 32)}`;
 }
 
+function coreAddressHash(network, address) {
+  try {
+    return core.addressToPubKeyHash(network, address);
+  } catch (e) {
+    throw new Error(`${address} is not a ${networkOf(network).label} Core address (${e.message})`);
+  }
+}
+
+const rejectors = (s, r, p) => {
+  const c = getOwn(s.ceremonies, r.cid);
+  return c ? Object.keys(p.rejections).filter((k) => !Object.hasOwn(p.approvals, k)).map((k) => participantIndex(c.config, k)).filter(Boolean) : [];
+};
+
 export class Session {
   constructor({ mnemonic, passphrase = '', room, relay, log = () => {} }) {
     this.seed = seedFromMnemonic(mnemonic, passphrase);
@@ -174,8 +187,8 @@ export class Session {
     return {
       id: p.id, at: p.at, status: p.status, error: p.error, type: p.body.intent?.type, network: p.body.network,
       proposer: s.hellos[p.from]?.name ?? p.from.slice(0, 12), summary: safeDescribe(p.body.intent), note: p.body.note, intent: p.body.intent,
-      requirements: p.requirements.map((r) => ({ key: r.key, slot: r.slot, threshold: r.threshold, approvals: Object.keys(r.shares).map(Number), invalid: r.invalidShares })),
-      approvedByMe: Object.hasOwn(p.approvals, this.keys.authPub), rejections: Object.entries(p.rejections).map(([k, v]) => ({ by: s.hellos[k]?.name ?? k.slice(0, 12), reason: v.reason })),
+      requirements: p.requirements.map((r) => ({ key: r.key, slot: r.slot, threshold: r.threshold, approvals: Object.keys(r.shares).map(Number), invalid: r.invalidShares, rejected: rejectors(s, r, p) })),
+      approvedByMe: Object.hasOwn(p.approvals, this.keys.authPub), rejectedByMe: Object.hasOwn(p.rejections, this.keys.authPub), rejections: Object.entries(p.rejections).map(([k, v]) => ({ by: s.hellos[k]?.name ?? k.slice(0, 12), reason: v.reason })),
       broadcasts: p.broadcasts.map((b) => ({ at: b.at, by: s.hellos[b.from]?.name ?? b.from.slice(0, 12), ok: b.result.ok === true, error: typeof b.result.error === 'string' ? b.result.error : undefined, stHash: typeof b.result.stHash === 'string' ? b.result.stHash : undefined })), derived: p.body.derived,
     };
   }
@@ -470,10 +483,16 @@ export class Session {
         break;
       }
       case 'credit-transfer':
+        assert(typeof args.recipientId === 'string' && /^[1-9A-HJ-NP-Za-km-z]{42,44}$/.test(args.recipientId), 'the recipient is not an identity id');
+        assert(args.recipientId !== id.identityId, 'the recipient is this identity itself');
+        await this.checkAmount(ctx, id.identityId, args.amount);
+        assert(await retry(() => ctx.sdk.identities.fetch(args.recipientId)), `no identity ${args.recipientId} on ${networkOf(network).label}`);
         intent = { type: kind, ...base, identityId: id.identityId, recipientId: args.recipientId, amount: String(args.amount), nonce: String(ctx.nonce + 1n), signer };
         break;
       case 'credit-withdrawal':
-        intent = { type: kind, ...base, identityId: id.identityId, amount: String(args.amount), coreFeePerByte: args.coreFeePerByte ?? 1, pooling: 'Never', outputAddress: args.toAddress, outputPubKeyHash: core.addressToPubKeyHash(network, args.toAddress), nonce: String(ctx.nonce + 1n), signer };
+        await this.checkAmount(ctx, id.identityId, args.amount);
+        assert(BigInt(args.amount) % 1000n === 0n, 'withdrawals are paid in whole duffs; use at most 8 decimal places');
+        intent = { type: kind, ...base, identityId: id.identityId, amount: String(args.amount), coreFeePerByte: args.coreFeePerByte ?? 1, pooling: 'Never', outputAddress: args.toAddress, outputPubKeyHash: coreAddressHash(network, args.toAddress), nonce: String(ctx.nonce + 1n), signer };
         break;
       case 'identity-update': {
         const addKeys = (args.addKeys ?? []).map(({ cid, slot }) => {
@@ -482,13 +501,29 @@ export class Session {
           assert(k, `no completed key ${slot} in ceremony ${cid}`);
           return intentKey(c.cid, slot, k);
         });
-        intent = { type: kind, ...base, identityId: id.identityId, revision: String(ctx.revision + 1n), nonce: String(ctx.nonce + 1n), addKeys, disableKeyIds: args.disableKeyIds ?? [], signer: this.signerFor(id, args.signer ?? 'master') };
+        const disableKeyIds = args.disableKeyIds ?? [];
+        assert(addKeys.length || disableKeyIds.length, 'add or disable at least one key');
+        for (const k of disableKeyIds) assert(id.keys[k] && !id.keys[k].disabled, `the identity has no enabled key ${k}`);
+        assert(new Set(disableKeyIds).size === disableKeyIds.length, 'a key is listed twice to disable');
+        for (const k of addKeys) assert(!id.keys[k.keyId], `the identity already has a key ${k.keyId}; make the new keys with other numbers`);
+        assert(new Set(addKeys.map((k) => k.keyId)).size === addKeys.length, 'two of the keys to add have the same number');
+        const masters = (list) => list.filter((k) => k?.securityLevel === 'MASTER').length;
+        const adding = masters(addKeys);
+        const removing = masters(disableKeyIds.map((k) => id.keys[k]));
+        assert(adding <= 1 && removing <= 1 && adding === removing, adding > removing ? 'Platform adds a new master key only while disabling the old one in the same change; add the old master key\'s number to the keys to disable' : adding < removing ? 'Platform disables the master key only while adding a new one in the same change' : 'add and disable at most one master key at a time');
+        intent = { type: kind, ...base, identityId: id.identityId, revision: String(ctx.revision + 1n), nonce: String(ctx.nonce + 1n), addKeys, disableKeyIds, signer: this.signerFor(id, args.signer ?? 'master') };
         break;
       }
       default:
         throw new Error(`unknown proposal kind ${kind}`);
     }
     return this.propose(network, intent, args.note ?? '');
+  }
+
+  async checkAmount(ctx, identityId, amount) {
+    assert(/^[0-9]+$/.test(String(amount)) && BigInt(amount) > 0n, 'the amount must be more than zero');
+    const balance = BigInt((await retry(() => ctx.sdk.identities.balance(identityId))) ?? 0n);
+    assert(BigInt(amount) < balance, `the identity holds ${balance} credits, not enough for ${amount} credits and the fee`);
   }
 
   findProposal(prefix) {

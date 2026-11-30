@@ -52,7 +52,8 @@ export async function verifiedUtxos(network, address) {
     assert(tx.hash === u.txid, `Insight returned a transaction that does not hash to ${u.txid}`);
     const output = tx.outputs[u.vout];
     assert(output && output.script.toAddress(coreNet(network))?.toString() === address, `output ${u.txid}:${u.vout} does not pay ${address}`);
-    out.push({ ...u, satoshis: output.satoshis, scriptPubKey: output.script.toHex() });
+    const txlock = u.txlock === true || (!(u.confirmations > 0) && (await fetchTx(network, u.txid).catch(() => null))?.txlock === true);
+    out.push({ ...u, txlock, satoshis: output.satoshis, scriptPubKey: output.script.toHex() });
   }
   return out;
 }
