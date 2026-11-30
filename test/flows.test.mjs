@@ -110,9 +110,11 @@ test('a top-up whose lock Platform already consumed is marked used and says noth
   const resent = topUpSession({ broadcast: async () => { throw new Error('Asset lock transaction 4fef… output 0 already completely used'); }, balances: [10n, 30n] });
   assert.equal((await resent.s.topUp({ identityId: ID, duffs: 20000000 })).balanceAfter, 30n);
   assert.deepEqual(resent.used, [`topup:${ID}`]);
-  const dead = topUpSession({ broadcast: async () => { throw new Error('Asset lock transaction 4fef… output 0 only has 5 credits left out of 10 initial credits'); }, balances: [10n] });
-  await assert.rejects(dead.s.topUp({ identityId: ID, duffs: 20000000 }), /would refuse it again/);
-  assert.deepEqual(dead.used, []);
+  for (const refusal of ['Asset lock transaction 4fef… output 0 only has 5 credits left out of 10 initial credits on the asset lock but needs 9 credits to start processing', 'Asset lock transaction 4fef… is trying to be replayed and will be discarded']) {
+    const dead = topUpSession({ broadcast: async () => { throw new Error(refusal); }, balances: [10n] });
+    await assert.rejects(dead.s.topUp({ identityId: ID, duffs: 20000000 }), /would refuse it again, so it is set aside.*next top-up locks new funds/);
+    assert.deepEqual(dead.used, ['topup:refused']);
+  }
 });
 
 test('a top-up that lands is marked used; one whose balance never rises names its lock and how to retry it', async () => {
@@ -121,19 +123,26 @@ test('a top-up that lands is marked used; one whose balance never rises names it
   assert.equal(out.balanceAfter, 30n);
   assert.deepEqual(ok.used, [`topup:${ID}`]);
   const stuck = topUpSession({ broadcast: async () => {}, balances: [10n] });
-  await assert.rejects(stuck.s.topUp({ identityId: ID, duffs: 20000000 }), /asset lock 4fef4dde.*20000000 duffs.*before this session is reloaded or locked.*dti identity topup --identity 7nVX\w+ --index 2$/);
+  await assert.rejects(stuck.s.topUp({ identityId: ID, duffs: 20000000 }), /asset lock 4fef4dde.*20000000 duffs.*run the same top-up again with --duffs 20000000, or dti identity topup --identity 7nVX\w+ --index 2$/);
+  const hosted = topUpSession({ broadcast: async () => {}, balances: [10n] });
+  Object.assign(hosted.s, { forgetsLocks: true, relay: 'https://multisig.dashhq.org', data: { room: 'm_abc' }, identity: () => ({ identityId: ID, network: 'mainnet', keys: {} }) });
+  await assert.rejects(hosted.s.topUp({ identityId: ID, duffs: 20000000 }), /before this page is reloaded or locked.*dti room join m_abc --name NAME --relay https:\/\/multisig\.dashhq\.org, then dti identity topup --identity 7nVX\w+ --index 2 --confirm-mainnet$/);
   assert.deepEqual(stuck.used, []);
   const refused = topUpSession({ broadcast: async () => { throw new Error('some network failure'); }, balances: [10n] });
-  await assert.rejects(refused.s.topUp({ identityId: ID, duffs: 20000000 }), /did not take the top-up of asset lock 4fef4dde.*some network failure.*add the same amount again/);
+  await assert.rejects(refused.s.topUp({ identityId: ID, duffs: 20000000 }), /may not have taken the top-up of asset lock 4fef4dde.*some network failure.*if it did not rise, to retry/);
   assert.deepEqual(refused.used, []);
+  const unconfirmed = topUpSession({ broadcast: async () => { throw new Error('timeout waiting for the result'); }, balances: [10n, 10n, 30n] });
+  assert.equal((await unconfirmed.s.topUp({ identityId: ID, duffs: 20000000 })).balanceAfter, 30n);
+  assert.deepEqual(unconfirmed.used, [`topup:${ID}`]);
 });
 
 test('a top-up retried with the same amount reuses the journaled lock instead of building another', async (t) => {
   const fs = await import('node:fs');
   const os = await import('node:os');
   const path = await import('node:path');
+  const home = process.env.DTI_HOME;
   process.env.DTI_HOME = fs.mkdtempSync(path.join(os.tmpdir(), 'dti-topup-'));
-  t.after(() => fs.rmSync(process.env.DTI_HOME, { recursive: true, force: true }));
+  t.after(() => { fs.rmSync(process.env.DTI_HOME, { recursive: true, force: true }); if (home === undefined) delete process.env.DTI_HOME; else process.env.DTI_HOME = home; });
   t.mock.method(globalThis, 'fetch', async () => { throw new Error('no network in this test'); });
   const s = new Session({ mnemonic: MNEMONICS[0], passphrase: 'TREZOR' });
   const rec = { kind: 'topup', index: 3, duffs: 20000000, txid: 'ab'.repeat(32), vout: 0, state: 'chainlocked', coreChainLockedHeight: 100 };

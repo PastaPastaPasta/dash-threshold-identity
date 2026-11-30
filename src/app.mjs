@@ -13,8 +13,8 @@ import { network as networkOf, roomNetwork, roomPrefix } from './networks.mjs';
 import { sha256hex, hex, assert, toPlain, getOwn, sleep, base64ToHex, canonical } from './util.mjs';
 
 const SNAPSHOT = /ExecutionNotProved|affected.?state/i;
-const CONSUMED = /already completely used|OutPointAlreadyConsumed/i;
-const DEAD_LOCK = /only has \d+ credits left|OutPointNotEnoughBalance|StateTransitionReplay/i;
+const CONSUMED = /already completely used/i;
+const DEAD_LOCK = /only has \d+ credits left|is trying to be replayed/i;
 
 function safeDescribe(intent) {
   try {
@@ -613,7 +613,10 @@ export class Session {
     const sdk = await this.sdk(id.network);
     const before = (await retry(() => sdk.identities.balance(id.identityId))) ?? 0n;
     const what = `asset lock ${lock.txid} (${lock.duffs} duffs, top-up key ${lock.index})`;
-    const again = `To retry this lock without spending again, add the same amount again before this session is reloaded or locked; after that, use the command-line tool with the same phrase: dti identity topup --identity ${id.identityId} --index ${lock.index}${id.network === 'mainnet' ? ' --confirm-mainnet' : ''}`;
+    const cli = `dti identity topup --identity ${id.identityId} --index ${lock.index}${id.network === 'mainnet' ? ' --confirm-mainnet' : ''}`;
+    const again = this.forgetsLocks
+      ? `to retry this lock without spending again, add the same amount again before this page is reloaded or locked. After that, use the command-line tool with the same phrase: dti room join ${this.data?.room} --name NAME --relay ${this.relay ?? this.data?.relay}, then ${cli}`
+      : `to retry this lock without spending again, run the same top-up again with --duffs ${lock.duffs}, or ${cli}`;
     const landed = async (tries) => {
       for (let i = 0; i < tries; i++) {
         const now = (await retry(() => sdk.identities.balance(id.identityId))) ?? 0n;
@@ -635,12 +638,19 @@ export class Session {
         lock.markUsed('topup:consumed');
         throw new Error(`${what} was already added to an identity earlier, so it is now marked used and nothing was sent for it this time. Check the identity's balance before adding funds again`, { cause: e });
       }
-      if (DEAD_LOCK.test(text)) throw new Error(`Platform refused ${what} and would refuse it again (${text}); it cannot be retried as is`, { cause: e });
-      if (!SNAPSHOT.test(text)) throw new Error(`Platform did not take the top-up of ${what}: ${text}. ${again}`, { cause: e });
+      if (DEAD_LOCK.test(text)) {
+        lock.markUsed('topup:refused');
+        throw new Error(`Platform refused ${what} and would refuse it again, so it is set aside and nothing was added from it: ${text}. The next top-up locks new funds`, { cause: e });
+      }
+      if (!SNAPSHOT.test(text)) {
+        const done = await landed(3);
+        if (done) return done;
+        throw new Error(`Platform may not have taken the top-up of ${what} (${text}). Check the identity's balance; if it did not rise, ${again}`, { cause: e });
+      }
     }
     const done = await landed(10);
     if (done) return done;
-    throw new Error(`the top-up of ${what} was sent, but the identity's balance has not risen yet. Check the balance in a minute. If it did not rise: ${again}`);
+    throw new Error(`the top-up of ${what} was sent, but the identity's balance has not risen yet. Check the balance in a minute; if it did not rise, ${again}`);
   }
 
   async showIdentity(identityId) {

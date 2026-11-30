@@ -9,6 +9,7 @@ export class NetworkSession extends Session {
     this.relay = relay;
     this.network = networkOf(network).id;
     this.readOnly = this.network === 'mainnet' && !mainnetWrites;
+    this.forgetsLocks = true;
     if (room) this.useRoom(room, relay);
   }
 
