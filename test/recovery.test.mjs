@@ -254,3 +254,24 @@ test('a used journal lock is skipped for the next unused one, not a new lock', a
   assert.deepEqual([out.txid, chain.sent.length], [second.txid, 0]);
   assert.match(s.assetLockJournal(NET).get()['registration/0'].usedBy, /^identity:/);
 });
+
+test('a fresh InstantSend-locked payment, such as one from the faucet, can be locked before it confirms', async (t) => {
+  const locked = { ...fundingCoin(300000000), confirmations: 0 };
+  const pending = { ...fundingCoin(200000000), confirmations: 0 };
+  const raw = new Map([[locked.txid, locked.rawtx], [pending.txid, pending.rawtx]]);
+  t.mock.method(globalThis, 'fetch', async (url) => {
+    const p = new URL(url).pathname.replace(/^\/insight-api/, '');
+    const json = (body) => new Response(JSON.stringify(body));
+    let m;
+    if ((m = p.match(/^\/addr\/([^/]+)\/utxo$/))) return json([locked, pending].map(({ rawtx, scriptPubKey, ...x }) => ({ ...x, address: m[1] })));
+    if ((m = p.match(/^\/rawtx\/(\w+)$/))) return json({ rawtx: raw.get(m[1]) });
+    if ((m = p.match(/^\/tx\/(\w+)$/))) return json({ txid: m[1], confirmations: 0, txlock: m[1] === locked.txid });
+    return json({});
+  });
+  const list = await core.verifiedUtxos(NET, funding.address);
+  assert.deepEqual(list.map((u) => u.txlock), [true, false]);
+  const credit = core.registrationKey(funder.seed, NET, 0);
+  const built = core.buildAssetLock({ network: NET, funding, utxoList: list, creditAddress: credit.address, duffs: 250000000 });
+  assert.equal(new Transaction(built.rawtx).inputs[0].prevTxId.toString('hex'), locked.txid);
+  assert.throws(() => core.buildAssetLock({ network: NET, funding, utxoList: list, creditAddress: credit.address, duffs: 350000000 }), /holds 300000000 spendable duffs/);
+});

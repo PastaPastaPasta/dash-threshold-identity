@@ -114,9 +114,10 @@ await shot(a, 'keys-ready');
 await shot(c, 'keys-ready-phone');
 
 await view(a, 'identity');
+await a.page.click('[data-action=claim-fund]');
+await idle(a.page);
 await until(a.page, () => /Balance/.test(document.querySelector('.stage')?.textContent ?? ''), null, 60000);
 await shot(a, 'fund');
-await a.page.click('[data-action=claim-fund]');
 await a.page.waitForSelector('#fund-amount');
 await a.page.fill('#fund-amount', '0.5');
 await a.page.click('#form-identity-create button.dh-btn--primary');

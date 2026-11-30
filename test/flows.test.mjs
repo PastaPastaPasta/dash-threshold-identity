@@ -1,0 +1,86 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { MNEMONICS, people, runCeremony } from './helpers.mjs';
+import { reduce } from '../src/state.mjs';
+import { propose, reject, approve } from '../src/participant.mjs';
+import { makeProposalBody } from '../src/proposals.mjs';
+import { Session } from '../src/app.mjs';
+
+const ps = people(5);
+const ROOM = 'flow-room';
+const { cid, state, messages } = runCeremony(ps, { room: ROOM });
+const keys = state.ceremonies[cid].result.keys;
+const next = runCeremony(ps, { room: 'next-room', keys: [{ slot: 'master', keyId: 4, purpose: 'AUTHENTICATION', securityLevel: 'MASTER' }, { slot: 'high', keyId: 5, purpose: 'AUTHENTICATION', securityLevel: 'HIGH' }] });
+const ID = '7nVXwBc8CH98WmLBHWbE3QooBhEdw5j6Eqie3MN39fKY';
+const OTHER = '59FD7p2aXNV9AskEQM8JQ47BiM8rJjXhiPXBfwBMJfTX';
+const transfer = { type: 'credit-transfer', userFeeIncrease: 0, identityId: ID, recipientId: OTHER, amount: '1000', nonce: '1', signer: { keyId: keys.transfer.keyId, cid, slot: 'transfer' } };
+
+async function proposal() {
+  const msgs = [...messages, propose(ps[0].keys, ROOM, await makeProposalBody('testnet', transfer))];
+  return { msgs, id: Object.keys(reduce(msgs).proposals)[0] };
+}
+
+const summary = (msgs, id, me = ps[0]) => {
+  const s = reduce(msgs);
+  return Session.prototype.proposalSummary.call({ keys: me.keys }, s, s.proposals[id]);
+};
+
+test('a proposal lists which ceremony members rejected it, and whether I did', async () => {
+  const { msgs, id } = await proposal();
+  msgs.push(reject(ps[1].keys, ROOM, id, 'no'), reject(ps[2].keys, ROOM, id, 'no'));
+  const out = summary(msgs, id, ps[1]);
+  assert.deepEqual(out.requirements[0].rejected.sort(), [2, 3]);
+  assert.equal(out.rejectedByMe, true);
+  assert.equal(summary(msgs, id, ps[3]).rejectedByMe, false);
+  assert.equal(out.requirements[0].threshold, 3);
+  assert.equal(out.status, 'collecting');
+});
+
+test('a member who signed and then rejected still counts as a signature, not a rejection', async () => {
+  const { msgs, id } = await proposal();
+  msgs.push(approve(ps[1].seed, ps[1].keys, ROOM, reduce(msgs), id), reject(ps[1].keys, ROOM, id, 'changed my mind'));
+  assert.deepEqual(summary(msgs, id).requirements[0].rejected, []);
+});
+
+function session() {
+  const s = new Session({ mnemonic: MNEMONICS[0], passphrase: 'TREZOR' });
+  const identities = { [OTHER]: { id: OTHER } };
+  const sdk = { identities: { balance: async () => 5000n, fetch: async (x) => identities[x] ?? null } };
+  Object.assign(s, {
+    sync: async () => {},
+    identity: () => ({ identityId: ID, network: 'testnet', keys: Object.fromEntries(Object.values(keys).map((k) => [k.keyId, { keyId: k.keyId, cid, slot: k.slot, securityLevel: k.securityLevel }])) }),
+    ceremony: (c) => (c === next.cid ? next.state.ceremonies[next.cid] : state.ceremonies[cid]),
+    chainContext: async () => ({ sdk, nonce: 0n, revision: 1n, protocolVersion: 15 }),
+    propose: async (network, intent) => ({ network, intent }),
+  });
+  return s;
+}
+
+test('a transfer or withdrawal is refused before anyone signs when it cannot go through', async () => {
+  const s = session();
+  await assert.rejects(s.prepare('credit-transfer', { recipientId: 'nope', amount: '10', signer: 'transfer' }), /not an identity id/);
+  await assert.rejects(s.prepare('credit-transfer', { recipientId: ID, amount: '10', signer: 'transfer' }), /this identity itself/);
+  await assert.rejects(s.prepare('credit-transfer', { recipientId: OTHER, amount: '0', signer: 'transfer' }), /more than zero/);
+  await assert.rejects(s.prepare('credit-transfer', { recipientId: OTHER, amount: '5000', signer: 'transfer' }), /holds 5000 credits/);
+  await assert.rejects(s.prepare('credit-transfer', { recipientId: 'GWRSAVFMjXx8HpQFaNJMqBV7MBgMK4br5UESsB4S31Ec', amount: '10', signer: 'transfer' }), /no identity GWRS/);
+  const ok = await s.prepare('credit-transfer', { recipientId: OTHER, amount: '10', signer: 'transfer' });
+  assert.equal(ok.intent.amount, '10');
+  await assert.rejects(s.prepare('credit-withdrawal', { toAddress: 'XnmSLA4cEwUYzzk9cRLQHgAYcBCYF4ZZ36', amount: '2000', signer: 'transfer' }), /not a Testnet Core address/);
+  await assert.rejects(s.prepare('credit-withdrawal', { toAddress: 'yfPJczaCSeqsYgNFbFhaLw81ZGU5MHdRHv', amount: '1500', signer: 'transfer' }), /whole duffs/);
+  const w = await s.prepare('credit-withdrawal', { toAddress: 'yfPJczaCSeqsYgNFbFhaLw81ZGU5MHdRHv', amount: '2000', signer: 'transfer' });
+  assert.equal(w.intent.outputAddress, 'yfPJczaCSeqsYgNFbFhaLw81ZGU5MHdRHv');
+});
+
+test('a key change follows Platform\'s master key rule before anyone signs', async () => {
+  const s = session();
+  const add = (...slots) => slots.map((slot) => ({ cid: next.cid, slot }));
+  await assert.rejects(s.prepare('identity-update', { addKeys: add('master'), disableKeyIds: [2] }), /only while disabling the old one/);
+  await assert.rejects(s.prepare('identity-update', { addKeys: add('master', 'high'), disableKeyIds: [] }), /only while disabling the old one/);
+  const rotated = await s.prepare('identity-update', { addKeys: add('master', 'high'), disableKeyIds: [0, 2] });
+  assert.deepEqual(rotated.intent.addKeys.map((k) => k.keyId), [4, 5]);
+  await assert.rejects(s.prepare('identity-update', { addKeys: [], disableKeyIds: [0] }), /only while adding a new one/);
+  await assert.rejects(s.prepare('identity-update', { addKeys: [], disableKeyIds: [] }), /at least one key/);
+  await assert.rejects(s.prepare('identity-update', { addKeys: [], disableKeyIds: [9] }), /no enabled key 9/);
+  const ok = await s.prepare('identity-update', { addKeys: [], disableKeyIds: [2] });
+  assert.deepEqual(ok.intent.disableKeyIds, [2]);
+});

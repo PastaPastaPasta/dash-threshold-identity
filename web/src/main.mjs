@@ -78,9 +78,15 @@ $('#unlock-generate').onclick = () => {
 
 $('#lock').onclick = () => location.reload();
 
+addEventListener('hashchange', () => {
+  if (!$('#landing').hidden && !unlocking && new URLSearchParams(location.hash.slice(1)).has('room')) location.reload();
+});
+
+let unlocking = false;
 $('#form-unlock').onsubmit = async (e) => {
   e.preventDefault();
   if (!net) return;
+  unlocking = true;
   const form = e.target;
   const error = $('#unlock-error');
   error.hidden = true;
@@ -96,6 +102,7 @@ $('#form-unlock').onsubmit = async (e) => {
   } catch (err) {
     error.textContent = err.message;
     error.hidden = false;
+    unlocking = false;
     return;
   }
   attach(session);
@@ -106,6 +113,7 @@ $('#form-unlock').onsubmit = async (e) => {
   } catch {
     error.textContent = 'This page could not finish loading. Reload it and unlock again.';
     error.hidden = false;
+    unlocking = false;
     return;
   }
   form.reset();

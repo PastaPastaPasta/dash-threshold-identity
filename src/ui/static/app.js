@@ -39,6 +39,8 @@ let kind = 'credit-transfer';
 let picked = true;
 let funding = null;
 let picking = false;
+let newCeremony = false;
+let topping = false;
 let netStatus = null;
 let idInfo = null;
 let idLoading = false;
@@ -132,7 +134,11 @@ const ceremonyOf = (key) => ceremonies().find((c) => c.cid === key.split('/')[0]
 const identity = () => (state?.identities ?? []).filter((i) => onPage(i.network)).at(-1) ?? null;
 const proposals = () => (state?.proposals ?? []).filter((p) => onPage(p.network));
 const identityProposal = () => proposals().filter((p) => p.type === 'identity-create' && p.status !== 'invalid').at(-1) ?? null;
-const canSign = (p) => p.status === 'collecting' && !p.approvedByMe && p.requirements.some((r) => ceremonyOf(r.key)?.myIndex);
+const blocked = (p) => p.status === 'collecting' && p.requirements.some((r) => {
+  const c = ceremonyOf(r.key);
+  return c && r.threshold && c.participants.length - (r.rejected ?? []).length < r.threshold;
+});
+const canSign = (p) => p.status === 'collecting' && !blocked(p) && !replaced(p) && !p.approvedByMe && !p.rejectedByMe && p.requirements.some((r) => ceremonyOf(r.key)?.myIndex);
 const groupName = () => {
   const room = (state?.rooms ?? []).find((r) => r.room === state.room);
   if (state?.group) return state.group;
@@ -153,7 +159,7 @@ function stepStatus() {
     identity: { done: Boolean(id), note: id ? short(id.identityId, 12) : ip ? (ip.status === 'ready' ? 'ready to create' : 'collecting signatures') : 'not funded' },
     proposals: { done: false, note: '' },
   };
-  const open = proposals().filter((p) => p.type !== 'identity-create' && ['collecting', 'ready'].includes(p.status));
+  const open = proposals().filter((p) => p.type !== 'identity-create' && ['collecting', 'ready'].includes(p.status) && !blocked(p) && !replaced(p));
   const mine = open.filter(canSign).length;
   s.proposals.note = !id ? 'after the identity exists' : mine ? `${mine} ${mine === 1 ? 'needs' : 'need'} your signature` : open.length ? `${open.length} open` : 'none open';
   return s;
@@ -335,18 +341,51 @@ function networkPanel() {
 
 function keysView() {
   const later = laterCeremony();
+  if (newCeremony && !later && !readOnly()) {
+    const list = members();
+    const t = Math.max(2, Math.min(list.length, ceremony()?.threshold ?? Math.ceil((list.length + 1) / 2)));
+    return `<section class="step">
+      <h2 class="step__title">New group keys</h2>
+      <p class="step__lede">Make a new set of keys, for example to change who is in the group or how many must sign. They join the identity only when the group signs a "Change keys" proposal that adds them, which can also disable the old ones.</p>
+      ${ceremonyForm(list, t, nextKeys())}
+    </section>`;
+  }
   return later ? `${ceremonyPanel(later, 'A new key ceremony')}${keysViewFor(ceremony())}` : keysViewFor(ceremony());
 }
 
 function ceremonyPanel(c, title) {
   const me = c.participants.find((p) => p.index === c.myIndex);
   const wait = waitingOn(c);
-  return `<section class="step panel">
+  return `<section class="step panel ceremony-later">
     <h2 class="step__title">${esc(title)}</h2>
     <p class="step__lede">${esc(c.label)}. ${c.threshold} of ${c.participants.length} would sign with these keys, for example after a key rotation.</p>
     ${seats(c.participants.map((p) => ({ ...p, me: p.index === c.myIndex })), { filled: (p) => p.accepted, label: (p) => (p.completed ? 'done' : p.accepted ? 'accepted' : 'not yet') })}
     ${me && !me.accepted ? (readOnly() ? readOnlyNote() : acceptPanel(c)) : `<div class="waiting" role="status"><span class="dh-spin" aria-hidden="true"></span><p>${wait ? `Waiting for ${esc(names(wait.missing))} to ${esc(wait.what)}.` : 'Finishing.'}</p></div>${reminder(wait, c)}`}
   </section>`;
+}
+
+function ceremonyForm(list, t, rotation = null) {
+  return `<form class="panel" id="form-ceremony" data-form="ceremony">
+        <fieldset class="dh-fieldset"><legend class="dh-field__label">Who holds a share</legend>
+          <div class="picks">${list.map((m) => `<label class="dh-check"><input type="checkbox" id="cm-${esc(m.authPub.slice(0, 24))}" name="member" value="${esc(m.authPub)}" checked> ${esc(m.name)}</label>`).join('')}</div>
+        </fieldset>
+        <div class="dh-field">
+          <label class="dh-field__label" for="ceremony-threshold">Signatures needed</label>
+          <div class="threshold"><input class="dh-input" id="ceremony-threshold" name="threshold" type="number" min="2" max="${list.length}" value="${t}" required><span>of the members above</span></div>
+          <p class="dh-field__help">With ${t} of ${list.length}, any ${t} members can act together, and the identity survives losing ${list.length - t} seed ${list.length - t === 1 ? 'phrase' : 'phrases'}.</p>
+        </div>
+        <div class="dh-field"><label class="dh-field__label" for="ceremony-label">What the keys are for</label><input class="dh-input" id="ceremony-label" name="label" value="${esc(rotation ? `${groupName()} new keys` : `${groupName()} keys`)}" required></div>
+        ${platform.networks.length > 1 ? `<div class="dh-field"><label class="dh-field__label" for="ceremony-network">Network</label><select class="dh-select" id="ceremony-network" name="network">${platform.networks.map((n) => `<option${rotation && n === identity()?.network ? ' selected' : ''}>${esc(n)}</option>`).join('')}</select></div>` : ''}
+        <details class="dh-disclosure" id="d-keylayout"><summary><span>Key layout (advanced)</span></summary><p class="dh-field__help">${rotation ? `The new master, critical, document and transfer keys get numbers ${rotation[0].keyId} to ${rotation.at(-1).keyId}, after the keys the group already has.` : 'Leave empty for the standard four keys: master, critical, document and transfer.'}</p><textarea class="dh-textarea dh-input--mono" id="ceremony-keys" name="keys" rows="6">${rotation ? esc(JSON.stringify(rotation, null, 1)) : ''}</textarea></details>
+        <div class="dh-actions"><button class="dh-btn dh-btn--primary">Propose the key ceremony</button>${rotation ? '<button type="button" class="dh-btn dh-btn--quiet" data-action="cancel-ceremony">Cancel</button>' : ''}</div>
+        <p class="note">Every member then confirms the fingerprints and accepts. The rest runs by itself while their pages are open.</p>
+      </form>`;
+}
+
+function nextKeys() {
+  const used = ceremonies().flatMap((c) => Object.values(c.keys ?? {}).map((k) => Number(k.keyId)));
+  const start = Math.max(-1, ...used, ...Object.keys(identity()?.keys ?? {}).map(Number)) + 1;
+  return [['master', 'AUTHENTICATION', 'MASTER'], ['critical', 'AUTHENTICATION', 'CRITICAL'], ['high', 'AUTHENTICATION', 'HIGH'], ['transfer', 'TRANSFER', 'CRITICAL']].map(([slot, purpose, securityLevel], i) => ({ slot, keyId: start + i, purpose, securityLevel }));
 }
 
 function keysViewFor(c) {
@@ -358,32 +397,21 @@ function keysViewFor(c) {
       <p class="step__lede">The members create the identity's keys together. Afterwards each member holds a share, and a set number of them must sign for anything to happen. Nobody, at any point, holds a whole key.</p>
       ${c?.status === 'failed' ? `<div class="dh-notice dh-notice--error"><p>The last key ceremony failed: ${esc(c.problems.map((p) => p.reason ?? JSON.stringify(p)).join('; ') || 'a member reported a problem')}. Start a new one; members who acted honestly lose nothing.</p></div>` : ''}
       ${readOnly() ? readOnlyNote() : list.length < 2 ? `<div class="empty"><p class="empty__title">Waiting for members</p><p>A key ceremony needs at least two members. Invite the others first.</p><div class="dh-actions"><button class="dh-btn dh-btn--primary" data-action="copy-invite">Copy invite link</button></div></div>` : `
-      <form class="panel" id="form-ceremony" data-form="ceremony">
-        <fieldset class="dh-fieldset"><legend class="dh-field__label">Who holds a share</legend>
-          <div class="picks">${list.map((m) => `<label class="dh-check"><input type="checkbox" id="cm-${esc(m.authPub.slice(0, 24))}" name="member" value="${esc(m.authPub)}" checked> ${esc(m.name)}</label>`).join('')}</div>
-        </fieldset>
-        <div class="dh-field">
-          <label class="dh-field__label" for="ceremony-threshold">Signatures needed</label>
-          <div class="threshold"><input class="dh-input" id="ceremony-threshold" name="threshold" type="number" min="2" max="${list.length}" value="${t}" required><span>of the members above</span></div>
-          <p class="dh-field__help">With ${t} of ${list.length}, any ${t} members can act together, and the identity survives losing ${list.length - t} seed ${list.length - t === 1 ? 'phrase' : 'phrases'}.</p>
-        </div>
-        <div class="dh-field"><label class="dh-field__label" for="ceremony-label">What the keys are for</label><input class="dh-input" id="ceremony-label" name="label" value="${esc(`${groupName()} keys`)}" required></div>
-        ${platform.networks.length > 1 ? `<div class="dh-field"><label class="dh-field__label" for="ceremony-network">Network</label><select class="dh-select" id="ceremony-network" name="network">${platform.networks.map((n) => `<option>${esc(n)}</option>`).join('')}</select></div>` : ''}
-        <details class="dh-disclosure" id="d-keylayout"><summary><span>Key layout (advanced)</span></summary><p class="dh-field__help">Leave empty for the standard four keys: master, critical, document and transfer.</p><textarea class="dh-textarea dh-input--mono" id="ceremony-keys" name="keys" rows="6"></textarea></details>
-        <div class="dh-actions"><button class="dh-btn dh-btn--primary">Propose the key ceremony</button></div>
-        <p class="note">Every member then confirms the fingerprints and accepts. The rest runs by itself while their pages are open.</p>
-      </form>`}
+      ${ceremonyForm(list, t)}`}
     </section>`;
   }
   const me = c.participants.find((p) => p.index === c.myIndex);
   const wait = waitingOn(c);
   const done = c.status === 'complete';
   const label = (p) => (p.completed ? 'done' : p.revealed ? 'checking' : p.committed ? 'sharing' : p.accepted ? 'accepted' : 'not yet');
-  return `<section class="step">
+  const id = identity();
+  const missing = done && id ? Object.values(c.keys ?? {}).filter((k) => !Object.values(id.keys).some((x) => x.publicKey === k.groupPublicKey)) : [];
+  return `<section class="step"${done ? ` data-cid-done="${esc(c.cid)}"` : ''}>
     <h2 class="step__title">${done ? 'The group keys are ready' : 'Making the group keys'}</h2>
     <p class="step__lede">${esc(c.label)}. ${c.threshold} of ${c.participants.length} members must sign anything the identity does.</p>
     ${seats(c.participants.map((p) => ({ ...p, me: p.index === c.myIndex })), { filled: (p) => (done ? true : p.accepted), label })}
-    ${done ? `<div class="dh-actions"><button class="dh-btn dh-btn--primary" data-action="view" data-view="identity">Continue to the identity</button></div>
+    ${done && missing.length ? `<div class="dh-notice dh-notice--warn"><p><strong>These keys are not on the identity yet.</strong> Propose "Change keys" to add them; the same proposal can disable the old keys.</p><div class="dh-actions"><button class="dh-btn dh-btn--primary" data-action="rotate" data-cid="${esc(c.cid)}">Propose adding them</button></div></div>` : ''}
+    ${done ? `<div class="dh-actions">${missing.length ? '' : `<button class="dh-btn dh-btn--primary" data-action="view" data-view="${id ? 'proposals' : 'identity'}">${id ? 'Go to proposals' : 'Continue to the identity'}</button>`}${id && !readOnly() && !laterCeremony() ? '<button class="dh-btn" data-action="new-ceremony">Make new group keys</button>' : ''}</div>
       <details class="dh-disclosure" id="d-pubkeys"><summary><span>Group public keys</span></summary>${keyTable(Object.entries(c.keys ?? {}).map(([slot, k]) => ({ slot, ...k })))}</details>`
       : me && !me.accepted ? (readOnly() ? readOnlyNote() : acceptPanel(c))
       : `<div class="waiting" role="status"><span class="dh-spin" aria-hidden="true"></span><p>${wait ? `Waiting for ${esc(names(wait.missing))} to ${esc(wait.what)}.` : 'Finishing.'} ${me ? 'Your part runs by itself while this page is open.' : ''}</p></div>${reminder(wait, c)}`}
@@ -429,7 +457,8 @@ function identityView() {
       </dl>
       ${(() => { const n = proposals().filter(canSign).length; return n ? `<div class="dh-notice dh-notice--warn pending"><p><strong>${n === 1 ? '1 proposal needs' : `${n} proposals need`} your signature.</strong></p><button class="dh-btn dh-btn--primary" data-action="view" data-view="proposals">Review ${n === 1 ? 'it' : 'them'}</button></div>` : ''; })()}
       <details class="dh-disclosure" id="id-keys"><summary><span>The identity's keys</span></summary>${keyTable(Object.values(id.keys))}</details>
-      <div class="dh-actions">${proposals().some(canSign) ? '' : '<button class="dh-btn dh-btn--primary" data-action="view" data-view="proposals">Go to proposals</button>'}<button class="dh-btn" data-action="read-identity" data-id="${esc(id.identityId)}">Check on Platform</button></div>
+      ${topping && !readOnly() ? topUpForm(id) : ''}
+      <div class="dh-actions">${proposals().some(canSign) || topping ? '' : '<button class="dh-btn dh-btn--primary" data-action="view" data-view="proposals">Go to proposals</button>'}${readOnly() || topping ? '' : '<button class="dh-btn" data-action="show-topup">Add funds</button>'}<button class="dh-btn" data-action="read-identity" data-id="${esc(id.identityId)}">Check on Platform</button></div>
     </section>`;
   }
   if (!c || c.status !== 'complete') {
@@ -470,6 +499,24 @@ function identityView() {
   </section>`;
 }
 
+function topUpForm(id) {
+  const net = id.network;
+  const f = funding;
+  return `<form class="panel" id="form-topup" data-form="topup" data-id="${esc(id.identityId)}">
+      <h3 class="panel__title">Add funds to the identity</h3>
+      <p>Any member can top up the identity on their own, without signatures: your page locks ${unit(net)} from your funding address and adds it to the identity's balance.</p>
+      ${f ? `<p class="address">Your funding address <code class="wrap">${esc(f.address)}</code> <button type="button" class="dh-btn dh-btn--sm" data-action="copy" data-text="${esc(f.address)}">Copy</button></p>
+        <p>Balance: <strong>${esc(dashOfDuffs(f.duffs))} ${unit(net)}</strong> <button type="button" class="dh-btn dh-btn--sm dh-btn--quiet" data-action="funding">Refresh</button></p>`
+        : '<div class="dh-loading" role="status"><span class="dh-spin" aria-hidden="true"></span>Reading your address and balance…</div>'}
+      ${net === 'mainnet' ? '<p class="note mainnet-warn"><strong>Mainnet, real DASH.</strong> Your seed phrase controls this address, and this page can read it. Send only what you are about to lock.</p>' : ''}
+      ${net === 'testnet' ? '<p><a class="dh-link" href="https://faucet.dashhq.org/?network=testnet" target="_blank" rel="noopener noreferrer">Get testnet DASH from the faucet ↗</a></p>' : ''}
+      <div class="dh-field"><label class="dh-field__label" for="topup-amount">Amount to add</label>
+        <div class="dh-input-group"><input class="dh-input" id="topup-amount" name="amount" inputmode="decimal" autocomplete="off" required><span class="dh-input-group__addon">${unit(net)}</span></div>
+        <p class="dh-field__help">At least 0.001 ${unit(net)}. A small network fee is added. This takes one to three minutes; keep this page open.</p></div>
+      <div class="dh-actions"><button class="dh-btn dh-btn--primary">Lock and add funds</button><button type="button" class="dh-btn dh-btn--quiet" data-action="cancel-topup">Cancel</button></div>
+    </form>`;
+}
+
 function fundForm(net, f, enough, fresh = false) {
   return `<form class="panel" id="form-identity-create" data-form="identity">
       <div class="dh-field"><label class="dh-field__label" for="fund-amount">Amount to lock</label>
@@ -499,11 +546,13 @@ function proposalCard(p, { focus = false } = {}) {
       ${statusBadge(p)}
     </header>
     <p class="proposal__meta">Proposed by ${esc(p.proposer)} ${esc(ago(p.at))}${p.note ? `. ${esc(p.note)}` : ''}</p>
-    ${facts(p.intent) || `<ul class="proposal__summary">${p.summary.map((l) => `<li>${esc(l)}</li>`).join('')}</ul>`}
+    ${facts(p.intent, { derived: p.derived }) || `<ul class="proposal__summary">${p.summary.map((l) => `<li>${esc(l)}</li>`).join('')}</ul>`}
     ${first ? seats(first.people, { threshold: first.r.threshold, done: p.status === 'executed', refused: p.status === 'ready' && refused(p), filled: (x) => first.r.approvals.includes(x.index), label: (x) => (first.r.approvals.includes(x.index) ? 'signed' : '') }) : ''}
     ${reqs.length > 1 && p.status !== 'executed' ? `<p class="note">Needs signatures for ${reqs.length} keys; the count above is for the ${esc(SLOT_NAMES[first.r.slot] ?? first.r.slot)}.</p>` : ''}
     ${p.rejections.map((r) => `<p class="dh-notice dh-notice--warn">${esc(r.by)} rejected it: ${esc(r.reason || 'no reason given')}</p>`).join('')}
-    ${replaced(p) ? '<p class="note">Another proposal used the same nonce and went through, so this one can no longer be sent.</p>' : p.status === 'executed' ? '' : p.broadcasts.filter((b) => !b.ok).slice(-1).map((b) => `<div class="dh-notice dh-notice--error"><p>${esc(b.by)} tried to send it, and Platform refused: ${esc(plainError(b.error))}</p><details id="d-err-${esc(p.id.slice(0, 16))}"><summary>What Platform said</summary><pre>${esc(b.error)}</pre></details></div>`).join('')}
+    ${p.rejectedByMe && !blocked(p) && p.status === 'collecting' ? '<p class="note">You rejected this proposal.</p>' : ''}
+    ${blocked(p) ? '<p class="note">Too many members rejected it for it to get enough signatures. It can no longer be sent; propose it again if the group changes its mind.</p>' : ''}
+    ${replaced(p) ? '<p class="note">Another proposal with the same nonce went through first, so this one can no longer be sent. Propose it again if it is still needed.</p>' : p.status === 'executed' ? '' : p.broadcasts.filter((b) => !b.ok).slice(-1).map((b) => `<div class="dh-notice dh-notice--error"><p>${esc(b.by)} tried to send it, and Platform refused: ${esc(plainError(b.error))}</p><details id="d-err-${esc(p.id.slice(0, 16))}"><summary>What Platform said</summary><pre>${esc(b.error)}</pre></details></div>`).join('')}
     <div class="dh-actions">
       ${sign ? `<button class="dh-btn dh-btn--primary" data-action="review" data-id="${esc(p.id)}" data-sign="1">Review and sign</button>` : ''}
       ${execute ? `<button class="dh-btn${failed ? '' : ' dh-btn--primary'}" data-action="execute" data-id="${esc(p.id)}">${failed ? 'Try sending again' : p.type === 'identity-create' ? 'Create the identity' : 'Broadcast to Platform'}</button>` : ''}
@@ -527,7 +576,7 @@ function facts(intent, options) {
   }
 }
 
-function factsOf(intent, { full = false } = {}) {
+function factsOf(intent, { full = false, derived = null } = {}) {
   if (!intent || typeof intent !== 'object') return '';
   const rows = [];
   const key = intent.signer ? `${esc(SLOT_NAMES[intent.signer.slot] ?? intent.signer.slot)} #${Number(intent.signer.keyId)}` : null;
@@ -558,6 +607,9 @@ function factsOf(intent, { full = false } = {}) {
       break;
     default:
   }
+  const made = (field, label) => { if (typeof derived?.[field] === 'string' && !intent[field]) rows.push([label, `<code class="wrap" data-derived="${field}">${esc(derived[field])}</code> <button class="dh-btn dh-btn--sm" data-action="copy" data-text="${esc(derived[field])}">Copy</button>`]); };
+  if (intent.type === 'contract-create') made('contractId', 'New contract');
+  if (intent.type === 'document' && intent.document?.action === 'create') made('documentId', 'New document');
   if (key) rows.push(['Signing key', key]);
   if (full && (intent.nonce ?? intent.identityContractNonce ?? intent.identityNonce)) rows.push(['Nonce', esc(intent.nonce ?? intent.identityContractNonce ?? intent.identityNonce)]);
   return rows.length ? `<dl class="dh-kv dh-kv--ruled facts">${rows.map(([k, v]) => `<dt>${esc(k)}</dt><dd>${v}</dd>`).join('')}</dl>` : '';
@@ -572,11 +624,12 @@ function plainError(text) {
 
 const titleOf = (type) => KINDS[type]?.title ?? (type === 'identity-create' ? 'Create the identity' : type);
 const refused = (p) => p.broadcasts.some((b) => !b.ok);
-const replaced = (p) => p.status === 'ready' && refused(p) && p.intent && proposals().some((q) => q !== p && q.status === 'executed' && q.intent?.nonce !== undefined && q.intent?.nonce === p.intent.nonce && (q.intent?.identityId ?? q.intent?.ownerId) === (p.intent.identityId ?? p.intent.ownerId));
+const nonceOf = (i) => (i?.nonce ?? i?.identityNonce) !== undefined ? `identity|${i.identityId ?? i.ownerId}|${i.nonce ?? i.identityNonce}` : i?.identityContractNonce !== undefined ? `contract|${i.ownerId}|${i.contractId}|${i.identityContractNonce}` : null;
+const replaced = (p) => ['ready', 'collecting'].includes(p.status) && nonceOf(p.intent) !== null && proposals().some((q) => q !== p && q.status === 'executed' && nonceOf(q.intent) === nonceOf(p.intent));
 
 function doneRow(p) {
   const f = typeof p.intent?.amount === 'string' ? ` ${dashOfCredits(p.intent.amount)} ${platform.unit ?? unit(identity()?.network)}` : '';
-  return `<details class="done-row" id="done-${esc(p.id.slice(0, 16))}"><summary><span class="done-row__title">${esc(titleOf(p.type))}${esc(f)}</span><span class="muted">${esc(ago(p.at))}, proposed by ${esc(p.proposer)}</span>${replaced(p) ? '<span class="dh-badge dh-badge--outline">failed, then replaced</span>' : '<span class="dh-badge dh-badge--good">done</span>'}<span class="done-row__to muted">${p.intent?.recipientId ? `to ${esc(short(p.intent.recipientId, 10))}` : p.intent?.outputAddress ? `to ${esc(short(p.intent.outputAddress, 10))}` : ''}</span></summary>${proposalCard(p)}</details>`;
+  return `<details class="done-row" id="done-${esc(p.id.slice(0, 16))}"><summary><span class="done-row__title">${esc(titleOf(p.type))}${esc(f)}</span><span class="muted">${esc(ago(p.at))}, proposed by ${esc(p.proposer)}</span>${replaced(p) ? '<span class="dh-badge dh-badge--outline">replaced, not sent</span>' : '<span class="dh-badge dh-badge--good">done</span>'}<span class="done-row__to muted">${p.intent?.recipientId ? `to ${esc(short(p.intent.recipientId, 10))}` : p.intent?.outputAddress ? `to ${esc(short(p.intent.outputAddress, 10))}` : ''}</span></summary>${proposalCard(p)}</details>`;
 }
 
 function statusBadge(p) {
@@ -584,7 +637,7 @@ function statusBadge(p) {
     executed: ['good', 'done'], ready: refused(p) ? ['bad', 'refused by Platform'] : ['info', 'ready to broadcast'], collecting: [canSign(p) ? 'warn' : 'info', canSign(p) ? 'needs your signature' : p.approvedByMe ? 'you signed' : 'collecting signatures'],
     invalid: ['bad', 'invalid'], failed: ['bad', 'failed'],
   };
-  const [tone, text] = map[p.status] ?? ['info', p.status];
+  const [tone, text] = replaced(p) ? ['outline', 'replaced'] : blocked(p) ? ['bad', 'rejected'] : map[p.status] ?? ['info', p.status];
   return `<span class="dh-badge dh-badge--${tone}">${esc(text)}</span>`;
 }
 
@@ -594,11 +647,11 @@ function proposalsView() {
   const list = proposals().filter((p) => p.type !== 'identity-create' || p.status === 'executed').slice().reverse();
   const groups = [
     ['Needs your signature', list.filter(canSign)],
-    ['Ready to broadcast', list.filter((p) => p.status === 'ready' && !refused(p))],
+    ['Ready to broadcast', list.filter((p) => p.status === 'ready' && !refused(p) && !replaced(p))],
     ['Refused by Platform', list.filter((p) => p.status === 'ready' && refused(p) && !replaced(p))],
-    ['Waiting for others', list.filter((p) => p.status === 'collecting' && !canSign(p))],
+    ['Waiting for others', list.filter((p) => p.status === 'collecting' && !canSign(p) && !blocked(p) && !replaced(p))],
     ['History', list.filter((p) => p.status === 'executed' || replaced(p))],
-    ['Rejected or invalid', list.filter((p) => ['invalid', 'failed'].includes(p.status))],
+    ['Rejected or invalid', list.filter((p) => ['invalid', 'failed'].includes(p.status) || blocked(p))],
   ].filter(([, items]) => items.length);
   return `<section class="step">
     <div class="step__head"><h2 class="step__title">Proposals</h2>${readOnly() || view === 'new' ? '' : `<button class="dh-btn${list.some(canSign) ? '' : ' dh-btn--primary'}" data-action="new-proposal">New proposal</button>`}</div>
@@ -728,7 +781,7 @@ function reviewDialog(r, offerSign) {
     ${r.warnings.length ? `<div class="dh-notice dh-notice--info"><ul>${r.warnings.map((p) => `<li>${esc(p)}</li>`).join('')}</ul></div>` : ''}
     ${offerSign && r.ok && r.intent?.recipientId ? sentBefore(r) : ''}
     ${offerSign && r.ok && typeof r.intent?.amount === 'string' ? `<div class="confirm"><p>Before you sign, check with another member, not only ${esc(r.proposer)}, that the group agreed to send <strong>${esc(dashOfCredits(r.intent.amount))} ${esc(platform.unit ?? unit(identity()?.network))}</strong>${share(r.intent.amount, r.intent.identityId)} to:</p><p class="recipient"><code>${esc(chunked(r.intent.recipientId ?? r.intent.outputAddress))}</code></p></div>` : ''}
-    ${facts(r.intent, { full: true }) || `<ul class="proposal__summary">${r.summary.map((l) => `<li>${esc(l)}</li>`).join('')}</ul>`}
+    ${facts(r.intent, { full: true, derived: r.proposal?.derived }) || `<ul class="proposal__summary">${r.summary.map((l) => `<li>${esc(l)}</li>`).join('')}</ul>`}
     ${r.ok ? `<div class="checks"><p><strong>What your page checked</strong></p><ul>
       <li>It rebuilt the transaction from the proposal above, and the bytes to sign are exactly those.</li>
       <li>The signing key is the group's own key, with the level Platform requires for this.</li>
@@ -749,6 +802,13 @@ function reviewDialog(r, offerSign) {
 /* ---------------------------------------------------------------- events */
 
 const fund = (body) => act('Lock and propose the identity', () => api('POST', '/api/identity/create', body), { pending: 'Locking funds and waiting for the network to confirm it. This takes one to three minutes; keep this page open.', done: 'Identity proposed. The others can sign it now.' });
+const topUp = (body) => act('Add funds', async () => {
+  const r = await api('POST', '/api/identity/topup', body);
+  topping = false;
+  idInfo = null;
+  funding = null;
+  return r;
+}, { pending: 'Locking funds and waiting for the network to confirm it. This takes one to three minutes; keep this page open.', done: 'Funds added to the identity' });
 const broadcast = (id, mainnet = false) => act('Broadcast', async () => {
   const r = await api('POST', '/api/execute', { id, confirmMainnet: mainnet });
   if (!r.ok) throw new Error(r.error);
@@ -756,7 +816,7 @@ const broadcast = (id, mainnet = false) => act('Broadcast', async () => {
   return r;
 }, { pending: 'Combining the signatures and sending the transaction to Platform…', done: 'Done on Platform' });
 
-const enteredGroup = () => { view = null; picking = false; funding = null; platform.invite = null; platform.inviteLabel = null; };
+const enteredGroup = () => { view = null; picking = false; funding = null; newCeremony = false; topping = false; platform.invite = null; platform.inviteLabel = null; };
 
 function formData(form) {
   return Object.fromEntries(new FormData(form).entries());
@@ -808,7 +868,7 @@ document.addEventListener('submit', (e) => {
         say('The key layout is not valid JSON', 'bad');
         return;
       }
-      act('Propose the key ceremony', () => api('POST', '/api/ceremony/propose', { network: f.network ?? platform.networks[0], threshold: f.threshold, label: f.label, members: chosen, keys }), { done: 'Key ceremony proposed. Accept it below.' });
+      act('Propose the key ceremony', () => api('POST', '/api/ceremony/propose', { network: f.network ?? platform.networks[0], threshold: f.threshold, label: f.label, members: chosen, keys }), { done: 'Key ceremony proposed. Accept it below.' }).then((out) => { if (out) newCeremony = false; });
       break;
     }
     case 'accept':
@@ -850,6 +910,22 @@ document.addEventListener('submit', (e) => {
       }
       if (kind === 'identity-update') Object.assign(args, { addKeys: f.addKeys.split(',').map((x) => x.trim()).filter(Boolean).map((x) => { const [cid, slot] = x.split('/'); return { cid, slot }; }), disableKeyIds: f.disableKeyIds.split(',').map((x) => x.trim()).filter(Boolean).map(Number) });
       act('Propose', () => api('POST', '/api/propose', { kind, args }), { done: 'Proposed. The others see it now.' }).then((out) => { if (out) view = 'proposals'; });
+      break;
+    }
+    case 'topup': {
+      const amount = Number(String(f.amount).replace(',', '.'));
+      if (!(amount >= 0.001)) { say('Enter at least 0.001', 'bad'); return; }
+      const duffs = Math.round(amount * DUFFS_PER_DASH);
+      const network = identity()?.network;
+      if (isMainnet(network)) {
+        const expect = dashOfDuffs(duffs).replace(/,/g, '');
+        showDialog(`<header class="dlg__head"><h2 class="dlg__title">Add ${esc(expect)} DASH on Mainnet</h2></header>
+          <p class="dlg__lede">Your page builds an asset lock from your funding address, sends it, and adds it to the group's identity <code>${esc(form.dataset.id)}</code>. Nobody else needs to sign.</p>
+          ${mainnetGate(`This spends ${esc(expect)} DASH from your address, plus a small network fee.`, expect)}
+          <div class="dh-actions dh-actions--end dlg__foot"><button class="dh-btn" data-action="close">Not now</button><button class="dh-btn dh-btn--destructive" data-action="topup-confirmed" data-network="${esc(network)}" data-id="${esc(form.dataset.id)}" data-duffs="${duffs}" data-expect="${esc(expect)}">Lock real DASH</button></div>`);
+        return;
+      }
+      topUp({ identityId: form.dataset.id, duffs });
       break;
     }
     case 'reject':
@@ -908,6 +984,29 @@ document.addEventListener('click', (e) => {
       funding = await api('GET', '/api/funding', { network: platform.network });
     }, { pending: `Connecting to ${platform.label} Platform…`, done: `${platform.label} is reachable` }); break;
     case 'new-proposal': view = 'new'; picked = true; render(); break;
+    case 'new-ceremony': newCeremony = true; render(); window.scrollTo({ top: 0 }); break;
+    case 'cancel-ceremony': newCeremony = false; render(); break;
+    case 'show-topup': topping = true; if (!funding) loadFunding(); render(); break;
+    case 'cancel-topup': topping = false; render(); break;
+    case 'topup-confirmed':
+      if (!gatePassed(b.dataset.expect, b.dataset.network)) break;
+      dialog.close();
+      topUp({ identityId: b.dataset.id, duffs: Number(b.dataset.duffs), confirmMainnet: true });
+      break;
+    case 'rotate': {
+      const c = ceremonies().find((x) => x.cid === b.dataset.cid);
+      kind = 'identity-update';
+      picked = true;
+      view = 'new';
+      render();
+      const add = $('#np-addKeys');
+      const on = new Set(Object.values(identity()?.keys ?? {}).map((k) => k.publicKey));
+      if (add && c) add.value = Object.entries(c.keys ?? {}).filter(([, k]) => !on.has(k.groupPublicKey)).map(([slot]) => `${c.cid}/${slot}`).join(', ');
+      const off = $('#np-disableKeyIds');
+      if (off && c) off.value = Object.values(identity()?.keys ?? {}).filter((k) => !k.disabled && Object.hasOwn(c.keys ?? {}, k.slot)).map((k) => k.keyId).join(', ');
+      window.scrollTo({ top: 0 });
+      break;
+    }
     case 'cancel-new': view = 'proposals'; render(); break;
     case 'kind': kind = b.dataset.kind; picked = true; render(); $('#form-propose input:not([type=hidden])')?.focus(); break;
     case 'change-kind': picked = false; render(); break;
@@ -971,7 +1070,7 @@ async function loadFunding() {
   if (!c) return;
   const room = state.room;
   try {
-    const f = await api('GET', '/api/funding', { network: platform.hosted ? platform.network : c.network });
+    const f = await api('GET', '/api/funding', { network: platform.hosted ? platform.network : identity()?.network ?? c.network });
     if (state.room !== room) return;
     funding = f;
   } catch (e) {
