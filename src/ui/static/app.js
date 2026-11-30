@@ -512,7 +512,7 @@ function topUpForm(id) {
       ${net === 'testnet' ? '<p><a class="dh-link" href="https://faucet.dashhq.org/?network=testnet" target="_blank" rel="noopener noreferrer">Get testnet DASH from the faucet ↗</a></p>' : ''}
       <div class="dh-field"><label class="dh-field__label" for="topup-amount">Amount to add</label>
         <div class="dh-input-group"><input class="dh-input" id="topup-amount" name="amount" inputmode="decimal" autocomplete="off" required><span class="dh-input-group__addon">${unit(net)}</span></div>
-        <p class="dh-field__help">At least 0.001 ${unit(net)}. A small network fee is added. Adding funds waits for the next block, usually a few minutes and sometimes ten or more; keep this page open. If the page closes first, the locked ${unit(net)} stays yours and can be added with the command-line tool and the same phrase (<code>dti fund locks</code>, then <code>dti identity topup --index N</code>).</p></div>
+        <p class="dh-field__help">At least 0.001 ${unit(net)}. A small network fee is added. Adding funds waits for the next block, usually a few minutes and sometimes ten or more; keep this page open. If the page closes first, the locked ${unit(net)} stays yours and can be added with the command-line tool and the same phrase: <code>dti fund locks --network ${esc(net)}</code>, then <code>dti identity topup --identity ${esc(id.identityId)} --index N${net === 'mainnet' ? ' --confirm-mainnet' : ''}</code>.</p></div>
       <div class="dh-actions"><button class="dh-btn dh-btn--primary">Lock and add funds</button><button type="button" class="dh-btn dh-btn--quiet" data-action="cancel-topup">Cancel</button></div>
     </form>`;
 }
