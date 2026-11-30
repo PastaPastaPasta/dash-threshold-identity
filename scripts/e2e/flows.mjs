@@ -230,7 +230,14 @@ await run('key-rotation', async () => {
   if (!cid) throw new Error('the new ceremony id is not shown');
   const t = tag('rotate');
   await expectRefused(a, 'identity-update', { '#np-addKeys': `${cid.slice(0, 8)}/master`, '#np-disableKeyIds': '2' }, /master key only while disabling/, tag('bad rotate'));
-  await propose(a, 'identity-update', { '#np-addKeys': `${cid.slice(0, 8)}/master,${cid.slice(0, 8)}/critical,${cid.slice(0, 8)}/high,${cid.slice(0, 8)}/transfer`, '#np-disableKeyIds': '0,1,2,3' }, t);
+  await view(a, 'keys');
+  await a.page.click('[data-action=rotate]');
+  const prefill = { add: await a.page.inputValue('#np-addKeys'), off: await a.page.inputValue('#np-disableKeyIds') };
+  if (prefill.add !== ['master', 'critical', 'high', 'transfer'].map((slot) => `${cid}/${slot}`).join(', ') || prefill.off !== '0, 1, 2, 3') throw new Error(`rotation prefill is ${JSON.stringify(prefill)}`);
+  await a.page.fill('#np-note', t);
+  await a.page.click('#form-propose button.dh-btn--primary');
+  await idle(a);
+  await noBadToast(a, 'propose rotation');
   for (const m of [b, c, d]) await sign(m, t, { shotLabel: m === c ? 'review-rotation' : undefined });
   await execute(b, t);
   await noBadToast(b, 'broadcast rotation');

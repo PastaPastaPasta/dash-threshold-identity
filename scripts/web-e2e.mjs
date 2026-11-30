@@ -45,7 +45,7 @@ for (const [i, name] of NAMES.entries()) {
 const [a, b, c] = members;
 
 const until = (page, fn, arg, timeout) => page.waitForFunction(fn, arg, { polling: 500, ...(timeout ? { timeout } : {}) });
-const idle = (page) => until(page, () => !document.body.classList.contains('is-busy'));
+const idle = (page, timeout) => until(page, () => !document.body.classList.contains('is-busy'), null, timeout);
 async function shot(m, label) {
   if ((await m.page.evaluate(() => document.querySelector('#unlock-mnemonic')?.value?.length ?? 0)) > 0) throw new Error('seed field not empty at screenshot time');
   const width = await m.page.evaluate(() => document.documentElement.scrollWidth);
@@ -121,7 +121,7 @@ await shot(a, 'fund');
 await a.page.waitForSelector('#fund-amount');
 await a.page.fill('#fund-amount', '0.5');
 await a.page.click('#form-identity-create button.dh-btn--primary');
-await idle(a.page);
+await idle(a.page, 25 * 60 * 1000);
 await failIfToastBad(a, 'fund');
 log(a.name, 'asset lock and identity proposal:', await toast(a));
 

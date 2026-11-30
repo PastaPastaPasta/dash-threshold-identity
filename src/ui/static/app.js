@@ -512,7 +512,7 @@ function topUpForm(id) {
       ${net === 'testnet' ? '<p><a class="dh-link" href="https://faucet.dashhq.org/?network=testnet" target="_blank" rel="noopener noreferrer">Get testnet DASH from the faucet ↗</a></p>' : ''}
       <div class="dh-field"><label class="dh-field__label" for="topup-amount">Amount to add</label>
         <div class="dh-input-group"><input class="dh-input" id="topup-amount" name="amount" inputmode="decimal" autocomplete="off" required><span class="dh-input-group__addon">${unit(net)}</span></div>
-        <p class="dh-field__help">At least 0.001 ${unit(net)}. A small network fee is added. It waits for the next block, usually two to five minutes and sometimes longer; keep this page open.</p></div>
+        <p class="dh-field__help">At least 0.001 ${unit(net)}. A small network fee is added. Adding funds waits for the next block, usually a few minutes and sometimes ten or more; keep this page open. If the page closes first, the locked ${unit(net)} stays yours and can be added with the command-line tool and the same phrase: join this group with <code>dti room join</code>, find the lock with <code>dti fund locks --network ${esc(net)}</code>, then run <code>dti identity topup --identity ${esc(id.identityId)} --index N${net === 'mainnet' ? ' --confirm-mainnet' : ''}</code>.</p></div>
       <div class="dh-actions"><button class="dh-btn dh-btn--primary">Lock and add funds</button><button type="button" class="dh-btn dh-btn--quiet" data-action="cancel-topup">Cancel</button></div>
     </form>`;
 }
@@ -525,7 +525,7 @@ function fundForm(net, f, enough, fresh = false) {
       <details class="dh-disclosure" id="fund-advanced"${fresh ? ' open' : ''}><summary><span>Earlier locks</span></summary><p>If an earlier lock of yours was never used, for example because the page closed while it waited, that lock is used instead, at its own amount.</p>
       <label class="dh-check"><input type="checkbox" name="newLock"${fresh ? ' checked' : ''}> Lock new funds even if an earlier unused lock is found</label></details>
       <div class="dh-actions"><button class="dh-btn${f && !enough ? '' : ' dh-btn--primary'}"${f && !enough ? ' aria-describedby="fund-why"' : ''}>Lock and propose the identity</button>${f && !enough ? `<span class="dh-actions__note" id="fund-why">Your address holds ${esc(dashOfDuffs(f.duffs))} ${unit(net)}. Add ${unit(net)} first, unless an earlier unused lock of yours exists.</span>` : ''}</div>
-      <p class="note">The lock waits for the next block, usually two to five minutes and sometimes longer. Keep this page open.</p>
+      <p class="note">The lock waits for the next block, usually a few minutes and sometimes ten or more. Keep this page open.</p>
     </form>`;
 }
 
@@ -801,14 +801,15 @@ function reviewDialog(r, offerSign) {
 
 /* ---------------------------------------------------------------- events */
 
-const fund = (body) => act('Lock and propose the identity', () => api('POST', '/api/identity/create', body), { pending: 'Locking funds and waiting for the network to confirm it. It waits for the next block, usually two to five minutes and sometimes longer; keep this page open.', done: 'Identity proposed. The others can sign it now.' });
+const LOCK_WAIT = 'Locking funds and waiting for the next block to confirm them, usually a few minutes and sometimes ten or more. Keep this page open.';
+const fund = (body) => act('Lock and propose the identity', () => api('POST', '/api/identity/create', body), { pending: LOCK_WAIT, done: 'Identity proposed. The others can sign it now.' });
 const topUp = (body) => act('Add funds', async () => {
   const r = await api('POST', '/api/identity/topup', body);
   topping = false;
   idInfo = null;
   funding = null;
   return r;
-}, { pending: 'Locking funds and waiting for the network to confirm it. It waits for the next block, usually two to five minutes and sometimes longer; keep this page open.', done: 'Funds added to the identity' });
+}, { pending: LOCK_WAIT, done: 'Funds added to the identity' });
 const broadcast = (id, mainnet = false) => act('Broadcast', async () => {
   const r = await api('POST', '/api/execute', { id, confirmMainnet: mainnet });
   if (!r.ok) throw new Error(r.error);
@@ -1003,7 +1004,8 @@ document.addEventListener('click', (e) => {
       const on = new Set(Object.values(identity()?.keys ?? {}).map((k) => k.publicKey));
       if (add && c) add.value = Object.entries(c.keys ?? {}).filter(([, k]) => !on.has(k.groupPublicKey)).map(([slot]) => `${c.cid}/${slot}`).join(', ');
       const off = $('#np-disableKeyIds');
-      if (off && c) off.value = Object.values(identity()?.keys ?? {}).filter((k) => !k.disabled && Object.hasOwn(c.keys ?? {}, k.slot)).map((k) => k.keyId).join(', ');
+      const ours = new Set(Object.values(c?.keys ?? {}).map((k) => k.groupPublicKey));
+      if (off && c) off.value = Object.values(identity()?.keys ?? {}).filter((k) => !k.disabled && Object.hasOwn(c.keys ?? {}, k.slot) && !ours.has(k.publicKey)).map((k) => k.keyId).join(', ');
       window.scrollTo({ top: 0 });
       break;
     }

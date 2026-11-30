@@ -84,3 +84,72 @@ test('a key change follows Platform\'s master key rule before anyone signs', asy
   const ok = await s.prepare('identity-update', { addKeys: [], disableKeyIds: [2] });
   assert.deepEqual(ok.intent.disableKeyIds, [2]);
 });
+
+function topUpSession({ broadcast, balances }) {
+  const s = new Session({ mnemonic: MNEMONICS[0], passphrase: 'TREZOR' });
+  const used = [];
+  const reads = [...balances];
+  const sdk = {
+    identities: { fetch: async () => ({ id: ID }), balance: async () => (reads.length > 1 ? reads.shift() : reads[0]) },
+    stateTransitions: { broadcastAndWait: broadcast },
+  };
+  Object.assign(s, {
+    pollMs: 1,
+    sync: async () => {},
+    identity: () => ({ identityId: ID, network: 'testnet', keys: {} }),
+    sdk: async () => sdk,
+    assetLock: async () => ({ index: 2, duffs: 20000000, txid: '4fef4dde120ee8e24d0c8d020eb0e9ab38a6d7b77ccbe0866efb596f38ecdc1d', vout: 0, coreChainLockedHeight: 1594732, markUsed: (by) => used.push(by) }),
+  });
+  return { s, used };
+}
+
+test('a top-up whose lock Platform already consumed is marked used and says nothing more was spent', async () => {
+  const { s, used } = topUpSession({ broadcast: async () => { throw new Error('Asset lock transaction 4fef… output 0 already completely used'); }, balances: [10n] });
+  await assert.rejects(s.topUp({ identityId: ID, duffs: 20000000 }), /already added to an identity earlier, so it is now marked used and nothing was sent/);
+  assert.deepEqual(used, ['topup:consumed']);
+  const resent = topUpSession({ broadcast: async () => { throw new Error('Asset lock transaction 4fef… output 0 already completely used'); }, balances: [10n, 30n] });
+  assert.equal((await resent.s.topUp({ identityId: ID, duffs: 20000000 })).balanceAfter, 30n);
+  assert.deepEqual(resent.used, [`topup:${ID}`]);
+  for (const refusal of ['Asset lock transaction 4fef… output 0 only has 5 credits left out of 10 initial credits on the asset lock but needs 9 credits to start processing', 'Asset lock transaction 4fef… is trying to be replayed and will be discarded']) {
+    const dead = topUpSession({ broadcast: async () => { throw new Error(refusal); }, balances: [10n] });
+    await assert.rejects(dead.s.topUp({ identityId: ID, duffs: 20000000 }), /would refuse it again, so it is set aside.*next top-up locks new funds/);
+    assert.deepEqual(dead.used, ['topup:refused']);
+  }
+});
+
+test('a top-up that lands is marked used; one whose balance never rises names its lock and how to retry it', async () => {
+  const ok = topUpSession({ broadcast: async () => {}, balances: [10n, 10n, 30n] });
+  const out = await ok.s.topUp({ identityId: ID, duffs: 20000000 });
+  assert.equal(out.balanceAfter, 30n);
+  assert.deepEqual(ok.used, [`topup:${ID}`]);
+  const stuck = topUpSession({ broadcast: async () => {}, balances: [10n] });
+  await assert.rejects(stuck.s.topUp({ identityId: ID, duffs: 20000000 }), /asset lock 4fef4dde.*20000000 duffs.*run the same top-up again with --duffs 20000000, or dti identity topup --identity 7nVX\w+ --index 2$/);
+  const hosted = topUpSession({ broadcast: async () => {}, balances: [10n] });
+  Object.assign(hosted.s, { forgetsLocks: true, relay: 'https://multisig.dashhq.org', data: { room: 'm_abc' }, identity: () => ({ identityId: ID, network: 'mainnet', keys: {} }) });
+  await assert.rejects(hosted.s.topUp({ identityId: ID, duffs: 20000000 }), /before this page is reloaded or locked.*dti room join m_abc --name NAME --relay https:\/\/multisig\.dashhq\.org, then dti identity topup --identity 7nVX\w+ --index 2 --confirm-mainnet$/);
+  assert.deepEqual(stuck.used, []);
+  const refused = topUpSession({ broadcast: async () => { throw new Error('some network failure'); }, balances: [10n] });
+  await assert.rejects(refused.s.topUp({ identityId: ID, duffs: 20000000 }), /may not have taken the top-up of asset lock 4fef4dde.*some network failure.*if it did not rise, to retry/);
+  assert.deepEqual(refused.used, []);
+  const unconfirmed = topUpSession({ broadcast: async () => { throw new Error('timeout waiting for the result'); }, balances: [10n, 10n, 30n] });
+  assert.equal((await unconfirmed.s.topUp({ identityId: ID, duffs: 20000000 })).balanceAfter, 30n);
+  assert.deepEqual(unconfirmed.used, [`topup:${ID}`]);
+});
+
+test('a top-up retried with the same amount reuses the journaled lock instead of building another', async (t) => {
+  const fs = await import('node:fs');
+  const os = await import('node:os');
+  const path = await import('node:path');
+  const home = process.env.DTI_HOME;
+  process.env.DTI_HOME = fs.mkdtempSync(path.join(os.tmpdir(), 'dti-topup-'));
+  t.after(() => { fs.rmSync(process.env.DTI_HOME, { recursive: true, force: true }); if (home === undefined) delete process.env.DTI_HOME; else process.env.DTI_HOME = home; });
+  t.mock.method(globalThis, 'fetch', async () => { throw new Error('no network in this test'); });
+  const s = new Session({ mnemonic: MNEMONICS[0], passphrase: 'TREZOR' });
+  const rec = { kind: 'topup', index: 3, duffs: 20000000, txid: 'ab'.repeat(32), vout: 0, state: 'chainlocked', coreChainLockedHeight: 100 };
+  s.assetLockJournal('testnet').update((all) => { all['topup/3'] = rec; });
+  const lock = await s.assetLock('testnet', { duffs: 20000000, kind: 'topup' });
+  assert.equal(lock.index, 3);
+  assert.equal(lock.txid, rec.txid);
+  lock.markUsed('topup:consumed');
+  await assert.rejects(s.assetLock('testnet', { duffs: 20000000, kind: 'topup' }), /no network in this test|Insight/);
+});

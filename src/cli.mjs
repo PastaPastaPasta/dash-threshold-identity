@@ -31,7 +31,8 @@ An optional BIP39 passphrase comes from DTI_PASSPHRASE or --passphrase-file.
   dti identity create [--cid C] --duffs D      funder: lock D duffs and propose the identity (mainnet: --confirm-mainnet)
        (an earlier unused lock found on chain is resumed instead; --new-lock skips that, --index N picks one)
   dti identity show [--identity ID]            proved read: on-chain keys vs the group keys
-  dti identity topup [--identity ID] --duffs D
+  dti identity topup [--identity ID] --duffs D  add D duffs to the identity (mainnet: --confirm-mainnet)
+       (a journaled unused lock of the same amount is retried; --index N retries a lock found by dti fund locks)
 
   dti propose contract-create --schema FILE [--signer critical]
   dti propose contract-update --contract ID --schema FILE [--signer critical]
