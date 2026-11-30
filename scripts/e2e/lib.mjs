@@ -19,7 +19,7 @@ export function harness({ base, network, out, seeds }) {
   };
   const url = (hash = '') => `${base.replace(/\/?(\?.*)?$/, '/')}?network=${network}${hash}`;
   const until = (page, fn, arg, timeout) => page.waitForFunction(fn, arg, { polling: 500, ...(timeout ? { timeout } : {}) });
-  const idle = (m) => until(m.page, () => !document.body.classList.contains('is-busy'));
+  const idle = (m, timeout) => until(m.page, () => !document.body.classList.contains('is-busy'), null, timeout);
 
   async function member(name, viewName) {
     const dir = `${out}/profile-${name}`;
