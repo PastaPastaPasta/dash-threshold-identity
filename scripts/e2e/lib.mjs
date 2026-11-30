@@ -147,5 +147,6 @@ export function harness({ base, network, out, seeds }) {
     }
   }
 
+  process.on('exit', () => { if (results.some((r) => !r.ok)) process.exitCode = 1; });
   return { log, url, until, idle, member, shot, toast, noBadToast, badToast, view, checkAll, unlock, card, propose, openReview, sign, reject, execute, step, results };
 }

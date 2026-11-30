@@ -289,6 +289,7 @@ await run('reload-mid-flow', async () => {
   await sign(d, t);
   await d.ctx.close();
   const d2 = await h.member('dee', 'phone-light');
+  all[3] = d2;
   await unlock(d2, room);
   await view(d2, 'proposals');
   if (!(await card(d2, t).textContent()).includes('you signed')) throw new Error('after closing the tab, the signature is not remembered');

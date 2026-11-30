@@ -916,7 +916,6 @@ document.addEventListener('submit', (e) => {
       const amount = Number(String(f.amount).replace(',', '.'));
       if (!(amount >= 0.001)) { say('Enter at least 0.001', 'bad'); return; }
       const duffs = Math.round(amount * DUFFS_PER_DASH);
-      if (funding && funding.duffs < duffs + 20000) { say(`Your address holds ${dashOfDuffs(funding.duffs)} ${unit(identity()?.network)}; add funds to it first`, 'bad'); return; }
       const network = identity()?.network;
       if (isMainnet(network)) {
         const expect = dashOfDuffs(duffs).replace(/,/g, '');
@@ -1001,7 +1000,8 @@ document.addEventListener('click', (e) => {
       view = 'new';
       render();
       const add = $('#np-addKeys');
-      if (add && c) add.value = Object.keys(c.keys ?? {}).map((slot) => `${c.cid}/${slot}`).join(', ');
+      const on = new Set(Object.values(identity()?.keys ?? {}).map((k) => k.publicKey));
+      if (add && c) add.value = Object.entries(c.keys ?? {}).filter(([, k]) => !on.has(k.groupPublicKey)).map(([slot]) => `${c.cid}/${slot}`).join(', ');
       const off = $('#np-disableKeyIds');
       if (off && c) off.value = Object.values(identity()?.keys ?? {}).filter((k) => !k.disabled && Object.hasOwn(c.keys ?? {}, k.slot)).map((k) => k.keyId).join(', ');
       window.scrollTo({ top: 0 });
@@ -1070,7 +1070,7 @@ async function loadFunding() {
   if (!c) return;
   const room = state.room;
   try {
-    const f = await api('GET', '/api/funding', { network: platform.hosted ? platform.network : c.network });
+    const f = await api('GET', '/api/funding', { network: platform.hosted ? platform.network : identity()?.network ?? c.network });
     if (state.room !== room) return;
     funding = f;
   } catch (e) {
