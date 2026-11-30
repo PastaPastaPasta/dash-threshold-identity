@@ -24,6 +24,7 @@ const { log, until, idle, shot, view, checkAll, unlock, card, propose, sign, rej
 const only = process.env.FLOWS ? new Set(process.env.FLOWS.split(',')) : null;
 const run = (name, fn) => (only && !only.has(name) ? Promise.resolve(null) : step(name, fn));
 const stamp = Date.now().toString(36);
+const LOCK_WAIT = 25 * 60 * 1000;
 const tag = (what) => `${what} ${stamp}`;
 
 const [a, b, c, d] = [
@@ -103,7 +104,7 @@ await run('fund-and-create-identity', async () => {
     if (await a.page.locator('#fund-amount').count()) {
       await a.page.fill('#fund-amount', '0.6');
       await a.page.click('#form-identity-create button.dh-btn--primary');
-      await idle(a);
+      await idle(a, LOCK_WAIT);
       await noBadToast(a, 'fund');
     }
     for (const [i, m] of [b, c, d].entries()) {
@@ -127,7 +128,7 @@ await run('top-up', async () => {
   await b.page.fill('#topup-amount', '0.2');
   const files = [await shot(b, 'topup-form')];
   await b.page.click('#form-topup button.dh-btn--primary');
-  await idle(b);
+  await idle(b, LOCK_WAIT);
   await noBadToast(b, 'top up');
   const after = await balance(b);
   log('top-up', before, '->', after);
