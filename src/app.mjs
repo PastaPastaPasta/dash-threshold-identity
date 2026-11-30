@@ -13,6 +13,7 @@ import { network as networkOf, roomNetwork, roomPrefix } from './networks.mjs';
 import { sha256hex, hex, assert, toPlain, getOwn, sleep, base64ToHex, canonical } from './util.mjs';
 
 const SNAPSHOT = /ExecutionNotProved|affected.?state/i;
+const CONSUMED = /already completely used|OutPointAlreadyConsumed/i;
 
 function safeDescribe(intent) {
   try {
@@ -610,10 +611,16 @@ export class Session {
     const st = await core.topUpTransition({ network: id.network, seed: this.seed, index: lock.index, identityId: id.identityId, proof: { coreChainLockedHeight: lock.coreChainLockedHeight, txid: lock.txid, vout: lock.vout } });
     const sdk = await this.sdk(id.network);
     const before = (await retry(() => sdk.identities.balance(id.identityId))) ?? 0n;
+    const what = `asset lock ${lock.txid} (${lock.duffs} duffs, top-up key ${lock.index})`;
     try {
       await sdk.stateTransitions.broadcastAndWait(st);
     } catch (e) {
-      if (!SNAPSHOT.test(errorText(e))) throw e;
+      const text = errorText(e);
+      if (CONSUMED.test(text)) {
+        lock.markUsed(`topup:consumed`);
+        throw new Error(`${what} was already added to an identity, so nothing more was spent; it is now marked used. Check the identity's balance before adding funds again`);
+      }
+      if (!SNAPSHOT.test(text)) throw new Error(`Platform did not take the top-up of ${what}: ${text}. Add funds again with the same amount to retry this lock without spending again`);
     }
     for (let i = 0; i < 10; i++) {
       const now = (await retry(() => sdk.identities.balance(id.identityId))) ?? 0n;
@@ -621,9 +628,9 @@ export class Session {
         lock.markUsed(`topup:${id.identityId}`);
         return { identityId: id.identityId, assetLock: lock.txid, duffs: lock.duffs, balanceBefore: before, balanceAfter: now };
       }
-      await sleep(3000);
+      await sleep(this.pollMs ?? 3000);
     }
-    throw new Error('top-up broadcast, but the proved balance did not increase');
+    throw new Error(`the top-up of ${what} was sent, but the identity's balance has not risen yet. Check the balance in a minute; if it did not rise, add funds again with the same amount and the same lock is retried, with nothing more spent`);
   }
 
   async showIdentity(identityId) {
