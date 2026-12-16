@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { MNEMONICS, people, runCeremony } from './helpers.mjs';
 import { serveRelay } from '../src/relay/node-server.mjs';
+import { groupFingerprint } from '../src/derive.mjs';
 import { Session } from '../src/app.mjs';
 import { isNetwork, network, roomPrefix, roomNetwork, roomOnNetwork } from '../src/networks.mjs';
 import { NetworkSession } from '../web/src/session.mjs';
@@ -241,4 +242,28 @@ test('the base session also asks for an explicit confirmation before signing or 
   t.mock.method(Session.prototype, 'findProposal', () => ({ s: {}, p: { id: 'a'.repeat(64), status: 'ready', body: { network: 'mainnet', intent: {} } } }));
   await assert.rejects(s.approve('a'), /signs a Mainnet transition; confirm it explicitly/);
   await assert.rejects(s.execute('a'), /broadcasts a Mainnet transition; confirm it explicitly/);
+});
+
+test('group fingerprints agree across viewers and bind the exact named roster in this room', () => {
+  const ps = people(3);
+  const room = 'fingerprint-check';
+  const { messages } = runCeremony(ps, { room, threshold: 2 });
+  const views = ps.map((_, i) => {
+    const session = new Session({ ...phrase, mnemonic: MNEMONICS[i] });
+    session.data = { room, messages };
+    return session.status();
+  });
+  const { members, groupFingerprint: code } = views[0];
+  assert.match(code, /^[A-F0-9]{4}(-[A-F0-9]{4}){4}$/);
+  for (const view of views) {
+    const c = view.ceremonies[0];
+    assert.equal(view.groupFingerprint, code);
+    assert.equal(c.groupFingerprint, code);
+    assert.equal(c.participants.find((p) => p.index === c.myIndex).fingerprint, view.me.fingerprint);
+  }
+  assert.equal(groupFingerprint(room, members.toReversed()), code);
+  assert.notEqual(groupFingerprint(room, members.slice(1)), code);
+  assert.notEqual(groupFingerprint('other-room', members), code);
+  assert.notEqual(groupFingerprint(room, [{ ...members[0], name: 'other' }, ...members.slice(1)]), code);
+  assert.notEqual(groupFingerprint(room, [{ ...members[0], fingerprint: members[1].fingerprint }, ...members.slice(1)]), code);
 });

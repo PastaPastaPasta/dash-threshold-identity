@@ -1,3 +1,4 @@
+import { buildAssetLockProof } from './core.mjs';
 import { sdkModule, protocolVersionOf } from './sdk.mjs';
 import { hex, unhex, assert, toPlain, isHex } from '../util.mjs';
 
@@ -63,12 +64,16 @@ export function validateIntent(intent) {
   for (const f of ['revision', 'nonce', 'identityNonce', 'identityContractNonce', 'amount']) if (Object.hasOwn(intent, f)) assert(isUint(intent[f]), `bad ${f}`);
   if (intent.signer !== undefined) checkSigner(intent.signer);
   switch (intent.type) {
-    case 'identity-create':
-      exactly(intent.assetLockProof, ['coreChainLockedHeight', 'txid', 'vout', 'keyIndex', 'funder']);
-      assert(isInt(intent.assetLockProof.coreChainLockedHeight) && isHex(intent.assetLockProof.txid, 32) && isInt(intent.assetLockProof.vout) && isInt(intent.assetLockProof.keyIndex) && isHex(intent.assetLockProof.funder, 32), 'bad asset lock proof');
+    case 'identity-create': {
+      const p = intent.assetLockProof;
+      const instant = p?.instantLock !== undefined;
+      exactly(p, ['txid', 'vout', 'keyIndex', 'funder', ...(instant ? ['instantLock', 'rawtx'] : ['coreChainLockedHeight'])]);
+      assert(isHex(p.txid, 32) && isInt(p.vout, 0xffffffff) && isInt(p.keyIndex) && isHex(p.funder, 32), 'bad asset lock proof');
+      assert(instant ? isHex(p.instantLock) && isHex(p.rawtx) : isInt(p.coreChainLockedHeight, 0xffffffff), 'bad asset lock proof');
       checkKeys(intent.keys);
       assert(intent.keys.length >= 1, 'identity needs keys');
       break;
+    }
     case 'identity-update':
       checkKeys(intent.addKeys);
       assert(Array.isArray(intent.disableKeyIds) && intent.disableKeyIds.every((id) => isInt(id, 999)), 'bad disableKeyIds');
@@ -152,8 +157,7 @@ export async function buildTransition(intent, { popSignatures = {} } = {}) {
   let derived = {};
   switch (intent.type) {
     case 'identity-create': {
-      const p = intent.assetLockProof;
-      const proof = m.AssetLockProof.createChainAssetLockProof(p.coreChainLockedHeight, new m.OutPoint(p.txid, p.vout));
+      const proof = buildAssetLockProof(m, intent.assetLockProof);
       const t = new m.IdentityCreateTransition({ publicKeys: intent.keys.map((k) => keyInCreation(m, k, popSignatures[k.keyId])), assetLockProof: proof, userFeeIncrease: fee });
       derived = { identityId: t.identityId.toBase58() };
       st = t.toStateTransition();
@@ -262,7 +266,7 @@ export function describeIntent(intent) {
   const json = (v) => JSON.stringify(v);
   switch (intent.type) {
     case 'identity-create':
-      return [`Create a new identity funded by asset lock ${intent.assetLockProof.txid}:${intent.assetLockProof.vout} (chain-locked at ${intent.assetLockProof.coreChainLockedHeight})`,
+      return [`Create a new identity funded by asset lock ${intent.assetLockProof.txid}:${intent.assetLockProof.vout} (${intent.assetLockProof.instantLock ? 'InstantSend proof' : `chain-locked at ${intent.assetLockProof.coreChainLockedHeight}`})`,
         ...intent.keys.map((k) => `  key ${k.keyId}: ${k.purpose}/${k.securityLevel} BLS ${k.publicKey} (${k.slot})`), ...fee];
     case 'identity-update':
       return [`Update identity ${intent.identityId} to revision ${intent.revision} (nonce ${intent.nonce})${signer}`,

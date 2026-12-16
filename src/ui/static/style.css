@@ -73,13 +73,12 @@ p { max-width: 70ch; }
 .quorum__count { color: var(--dh-ink); font-weight: var(--dh-w-strong); }
 
 .people { list-style: none; margin: 16px 0; padding: 0; border-top: 1px solid var(--dh-line); }
-.person { display: grid; grid-template-columns: 40px minmax(0, 1fr) auto; gap: 4px 14px; align-items: center; padding: 12px 0; border-bottom: 1px solid var(--dh-line); }
-.people--compact .person { grid-template-columns: minmax(80px, 1fr) auto auto; }
-.person .seat__disc { width: 36px; height: 36px; font-size: 15px; border-style: solid; }
-.person--me .seat__disc { border-color: var(--dh-act); }
+.fp-check { justify-content: space-between; }
+.group-roster { margin-top: 20px; }
+.group-fp { display: block; width: fit-content; color: var(--dh-brand-ink); font-size: clamp(17px, 4.2vw, 25px); font-weight: var(--dh-w-strong); letter-spacing: .025em; user-select: all; }
+.person { display: flex; align-items: baseline; justify-content: space-between; flex-wrap: wrap; gap: 4px 14px; padding: 12px 0; border-bottom: 1px solid var(--dh-line); }
+.fp { font-size: 13px; user-select: all; }
 .person__name { font-weight: var(--dh-w-ui); overflow-wrap: anywhere; }
-.fp { white-space: nowrap; letter-spacing: .02em; }
-.person__check { color: var(--dh-ink-2); font-size: var(--dh-fs-sm); justify-self: end; }
 
 .picks { display: flex; flex-wrap: wrap; gap: 8px 20px; }
 .threshold { display: flex; align-items: center; gap: 10px; }
@@ -144,10 +143,6 @@ body.is-busy .dh-btn--primary { opacity: .7; pointer-events: none; }
   .group { align-items: flex-start; }
   .group__actions { width: 100%; }
   .group__actions > .dh-btn { flex: 1; }
-  .person { grid-template-columns: 36px minmax(0, 1fr) auto; }
-  .person .fp { grid-column: 2 / -1; grid-row: 2; white-space: normal; font-size: 12.5px; }
-  .people--compact .person { grid-template-columns: minmax(0, 1fr) auto; }
-  .people--compact .person .fp { grid-column: 1 / -1; }
   .panel, .proposal { padding: 16px; }
   .dlg { --dlg-pad: 18px; }
   .seat { width: 76px; }
@@ -188,31 +183,15 @@ body.is-busy .dh-btn--primary { opacity: .7; pointer-events: none; }
 }
 .kind-picked { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 12px 14px; border: 1px solid var(--dh-line); border-radius: var(--dh-r2); margin-bottom: 16px; }
 .kind-picked p { margin: 0; }
-@media (min-width: 601px) {
-  .person:not(.people--compact .person) .fp { grid-column: 2; grid-row: 2; }
-  .person:not(.people--compact .person) .person__check { grid-column: 3; grid-row: 1 / span 2; }
-}
-.person__stop { grid-column: 1 / -1; margin: 8px 0 0; }
-.person__check .dh-btn { margin-left: 8px; }
 @media (max-width: 600px) {
   .dlg__head { position: sticky; top: 0; z-index: 1; margin: -18px -18px 6px; padding: 14px 18px 10px; background: var(--dh-surface); border-bottom: 1px solid var(--dh-line); }
 }
 .pending { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; margin: 16px 0; }
 .pending p { margin: 0; }
-.person__check--pair { display: flex; flex-wrap: wrap; gap: 8px; justify-content: flex-end; }
-.pill { display: inline-flex; align-items: center; gap: 6px; min-height: 34px; padding: 4px 12px; border: 1px solid var(--dh-line-2, var(--dh-line)); border-radius: 999px; color: var(--dh-ink); font-size: var(--dh-fs-sm); font-weight: var(--dh-w-ui); background: var(--dh-surface); cursor: pointer; }
-.pill:has(input:checked) { border-color: var(--dh-good, #1a7f37); }
-.pill--bad { border-color: var(--dh-bad); color: var(--dh-bad); }
-.person__check--pair .dh-btn { margin-left: 0; }
-.fp--mine { font-size: 1.05em; font-weight: 600; }
 .demo__label { margin: 0 0 8px; color: var(--dh-ink-2); font-size: var(--dh-fs-sm); }
 .nets-more { margin-top: 8px; }
 .nets-more summary { cursor: pointer; color: var(--dh-ink-2); font-size: var(--dh-fs-sm); }
 .nets-more .nets { margin-top: 8px; }
-@media (max-width: 480px) {
-  .person:not(.people--compact .person) .person__check--pair { grid-column: 1 / -1; grid-row: auto; justify-content: flex-start; }
-  .person__name { white-space: nowrap; }
-}
 .checked-line { display: flex; gap: 8px; align-items: center; margin: 0 0 12px; color: var(--dh-ink-2); font-size: var(--dh-fs-sm); }
 @media (min-width: 861px) { .toast { top: 76px; bottom: auto; } }
 @media (max-width: 600px) { #dialog .dlg__foot { position: static; } }

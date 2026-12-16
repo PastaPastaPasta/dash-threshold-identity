@@ -5,9 +5,11 @@ import os from 'node:os';
 import path from 'node:path';
 import dashcore from '@dashevo/dashcore-lib';
 import { MNEMONICS, people, runCeremony } from './helpers.mjs';
+import { BinaryReader, BinaryWriter } from '@bufbuild/protobuf/wire';
+import { approve } from '../src/participant.mjs';
 import { Session } from '../src/app.mjs';
 import { openRoom, addMessages } from '../src/store.mjs';
-import { buildTransition } from '../src/platform/transitions.mjs';
+import { buildTransition, validateIntent } from '../src/platform/transitions.mjs';
 import * as core from '../src/platform/core.mjs';
 
 const { Transaction, Script, Address } = dashcore;
@@ -31,7 +33,7 @@ function lockTx(kind, index, duffs) {
   return { ...built, kind, index, duffs };
 }
 
-function fakeChain({ locks = [], fillers = 0, utxos = [], evicted = new Set() } = {}) {
+function fakeChain({ locks = [], fillers = 0, utxos = [], evicted = new Set(), instant = false } = {}) {
   const raw = new Map();
   const history = [];
   for (let i = 0; i < fillers; i++) history.push({ txid: `f${i}`.padStart(64, '0'), blockheight: 50 });
@@ -41,8 +43,29 @@ function fakeChain({ locks = [], fillers = 0, utxos = [], evicted = new Set() } 
   }
   for (const u of utxos) raw.set(u.txid, u.rawtx);
   const sent = [];
+  let feed, filter;
+  let mined = false;
   const fetch = async (url, init = {}) => {
     const u = new URL(url);
+    if (u.pathname === '/masternodes') return Response.json({ data: instant ? [{ address: '68.67.122.7:19999', status: 'ENABLED', versionCheck: 'success', platformHTTPPort: 1443 }] : [] });
+    if (u.pathname.endsWith('/getBestBlockHeight')) return new Response(frame([8, 100]));
+    if (u.pathname.endsWith('/subscribeToTransactionsWithProofs')) {
+      const request = new BinaryReader(init.body.subarray(5));
+      assert.equal(request.uint32(), 10);
+      const bloom = new BinaryReader(request.bytes());
+      assert.equal(request.uint32(), 24);
+      assert.equal(request.uint32(), 98);
+      const fields = {};
+      while (bloom.pos < bloom.len) {
+        const [field, wire] = bloom.tag();
+        fields[field] = wire === 2 ? Array.from(bloom.bytes()) : bloom.uint32();
+      }
+      filter = new dashcore.BloomFilter({ vData: fields[1], nHashFuncs: fields[2], nTweak: fields[3], nFlags: fields[4] });
+      return new Response(new ReadableStream({ start(controller) {
+        feed = controller;
+        feed.enqueue(frame([26, 0]));
+      } }));
+    }
     const p = u.pathname.replace(/^\/insight-api/, '');
     const json = (body, status = 200) => new Response(JSON.stringify(body), { status });
     let m;
@@ -57,16 +80,30 @@ function fakeChain({ locks = [], fillers = 0, utxos = [], evicted = new Set() } 
     if (p === '/tx/send' && init.method === 'POST') {
       const { rawtx } = JSON.parse(init.body);
       const tx = new Transaction(rawtx);
+      if (instant) {
+        assert.ok(feed, 'subscribe before broadcast');
+        assert.ok(filter.contains(Buffer.from(tx.id, 'hex')));
+        assert.ok(filter.contains(Buffer.from(tx.id, 'hex').reverse()));
+        for (const input of tx.inputs) assert.ok(filter.contains(input.toBufferWriter().toBuffer().subarray(0, 36)));
+        const mock = mockInstantLock(rawtx);
+        const batch = new BinaryWriter().tag(2, 2).fork().tag(1, 2).bytes(Uint8Array.of(0))
+          .tag(1, 2).bytes(Buffer.from(instant === 'wrong' ? mock.replace(/.{64}(?=.{256}$)/, '00'.repeat(32)) : mock, 'hex')).join().finish();
+        const message = frame(batch);
+        feed.enqueue(message.subarray(0, 3));
+        feed.enqueue(message.subarray(3, 18));
+        feed.enqueue(message.subarray(18));
+        feed.close();
+      }
       sent.push(tx);
       raw.set(tx.id, rawtx);
       evicted.delete(tx.id);
       return json({ txid: tx.id });
     }
-    if ((m = p.match(/^\/tx\/(\w+)$/))) return raw.has(m[1]) && !evicted.has(m[1]) ? json({ txid: m[1], blockheight: 100 }) : json({}, 404);
+    if ((m = p.match(/^\/tx\/(\w+)$/))) return raw.has(m[1]) && !evicted.has(m[1]) ? json({ txid: m[1], blockheight: instant === true && !mined ? -1 : 100 }) : json({}, 404);
     if ((m = p.match(/^\/addr\/([^/]+)\/utxo$/))) return json(utxos.map(({ rawtx, scriptPubKey, ...x }) => ({ ...x, address: m[1] })));
     return json({ error: `unexpected ${p}` }, 500);
   };
-  return { fetch, sent };
+  return { fetch, sent, mine: () => { mined = true; } };
 }
 
 function fakeSdk(existing = new Set()) {
@@ -274,4 +311,102 @@ test('a fresh InstantSend-locked payment, such as one from the faucet, can be lo
   const built = core.buildAssetLock({ network: NET, funding, utxoList: list, creditAddress: credit.address, duffs: 250000000 });
   assert.equal(new Transaction(built.rawtx).inputs[0].prevTxId.toString('hex'), locked.txid);
   assert.throws(() => core.buildAssetLock({ network: NET, funding, utxoList: list, creditAddress: credit.address, duffs: 350000000 }), /holds 300000000 spendable duffs/);
+});
+
+function frame(payload) {
+  const header = Buffer.alloc(5);
+  header.writeUInt32BE(payload.length, 1);
+  return Buffer.concat([header, Buffer.from(payload)]);
+}
+
+function mockInstantLock(rawtx) {
+  const tx = new Transaction(rawtx);
+  return new dashcore.InstantLock({
+    version: 1, txid: tx.id, cyclehash: 'ab'.repeat(32), signature: '12'.repeat(96),
+    inputs: tx.inputs.map((i) => ({ outpointHash: i.prevTxId.toString('hex'), outpointIndex: i.outputIndex })),
+  }).toString();
+}
+
+test('an unmined InstantSend asset lock can be proposed, rebuilt and resumed without another spend', async (t) => {
+  const chain = fakeChain({ instant: true, utxos: [fundingCoin(500000)] });
+  const sdk = fakeSdk();
+  const status = t.mock.method(sdk.system, 'status');
+  const { s } = session(t, chain, sdk);
+  const first = await s.proposeIdentityCreate({ cid, duffs: 250000 });
+  const { intent } = identityCreates(s)[0].body;
+  const proof = intent.assetLockProof;
+  assert.equal(proof.instantLock, mockInstantLock(chain.sent[0].serialize(true)));
+  assert.equal(proof.coreChainLockedHeight, undefined);
+  assert.equal(first.derived.identityId, await core.assetLockIdentityId(proof.txid, 0));
+  const review = await s.review(first.id, { online: false });
+  assert.ok(review.ok, review.problems.join(', '));
+  assert.equal((await s.proposeIdentityCreate({ cid })).id, first.id);
+  assert.equal(chain.sent.length, 1);
+  assert.equal(status.mock.callCount(), 0);
+  const changed = (fields) => ({ ...intent, assetLockProof: { ...proof, ...fields } });
+  assert.throws(() => validateIntent(changed({ coreChainLockedHeight: 2 })), /unexpected field/);
+  assert.throws(() => validateIntent(changed({ rawtx: undefined })), /bad asset lock/);
+  await assert.rejects(buildTransition(changed({ instantLock: '01feffffffff' })), /input count/);
+  await assert.rejects(buildTransition(changed({ vout: 1 })), /wrong asset lock/);
+  await assert.rejects(buildTransition(changed({ txid: 'cd'.repeat(32) })), /wrong asset lock/);
+  await assert.rejects(buildTransition(changed({ instantLock: mockInstantLock(lockTx('registration', 1, 300000).rawtx) })), /does not match/);
+});
+
+test('a top-up can use a serialized InstantSend proof without a block', async (t) => {
+  const chain = fakeChain({ instant: true, utxos: [fundingCoin(500000)] });
+  const { s } = session(t, chain, fakeSdk());
+  const proof = await s.assetLock(NET, { kind: 'topup', duffs: 250000 });
+  assert.equal(proof.state, 'instantlocked');
+  const identityId = await core.assetLockIdentityId('ac'.repeat(32), 0);
+  const st = await core.topUpTransition({ network: NET, seed: funder.seed, index: proof.index, identityId, proof });
+  assert.ok(Buffer.from(st.toBytes()).includes(Buffer.from(proof.instantLock, 'hex')));
+});
+
+test('a mismatched InstantSend proof falls back to the ChainLock for the same transaction', async (t) => {
+  const chain = fakeChain({ instant: 'wrong', utxos: [fundingCoin(500000)] });
+  const { s } = session(t, chain, fakeSdk());
+  const proof = await s.assetLock(NET, { duffs: 250000 });
+  assert.equal(proof.state, 'chainlocked');
+  assert.equal(proof.coreChainLockedHeight, 200);
+  assert.deepEqual(chain.sent.map((tx) => tx.id), [proof.txid]);
+});
+
+test('an expired InstantSend proof needs new signatures for the same identity, never a new spend', async (t) => {
+  const chain = fakeChain({ instant: true, utxos: [fundingCoin(500000)] });
+  const sdk = fakeSdk();
+  sdk.stateTransitions = { broadcastAndWait: async () => { throw new Error('10513 Instant lock proof signature is invalid'); } };
+  const { s } = session(t, chain, sdk);
+  const first = await s.proposeIdentityCreate({ cid, duffs: 250000 });
+  for (const p of ps.slice(0, 2)) await s.post([approve(p.seed, p.keys, ROOM, s.state(), first.id)]);
+  chain.mine();
+  const result = await s.execute(first.id);
+  assert.equal(result.ok, false);
+  assert.ok(result.replacement);
+  const { p } = s.findProposal(result.replacement);
+  assert.equal(p.status, 'collecting');
+  assert.equal(p.body.derived.identityId, first.derived.identityId);
+  assert.equal(p.body.intent.assetLockProof.coreChainLockedHeight, 200);
+  assert.equal((await s.proposeIdentityCreate({ cid })).id, result.replacement);
+  assert.equal(chain.sent.length, 1);
+});
+
+test('a rejected InstantSend top-up can retry once with the same outpoint and a ChainLock', async (t) => {
+  const chain = fakeChain({ instant: true, utxos: [fundingCoin(500000)] });
+  const sdk = fakeSdk();
+  const identityId = await core.assetLockIdentityId('ac'.repeat(32), 0);
+  const { s } = session(t, chain, sdk);
+  s.identity = () => ({ identityId, network: NET });
+  let sends = 0;
+  sdk.identities.fetch = async () => ({});
+  sdk.identities.balance = async () => sends === 2 ? 1000n : 0n;
+  sdk.stateTransitions = { broadcastAndWait: async (st) => {
+    if (++sends === 1) {
+      chain.mine();
+      throw new Error('InvalidInstantAssetLockProofSignatureError');
+    }
+    assert.ok(Buffer.from(st.toBytes()).includes(Buffer.from(chain.sent[0].id, 'hex').reverse()));
+  } };
+  assert.equal((await s.topUp({ identityId, duffs: 250000 })).balanceAfter, 1000n);
+  assert.equal(sends, 2);
+  assert.equal(chain.sent.length, 1);
 });

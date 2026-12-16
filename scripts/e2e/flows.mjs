@@ -82,7 +82,7 @@ if (!room) {
       await m.page.waitForSelector('#form-accept', { timeout: 60000 });
       await checkAll(m.page, '#form-accept input[name=fp]:not(:checked)');
       if (m === d) await shot(m, 'ceremony-accept');
-      await m.page.click('#form-accept button');
+      await m.page.click('#form-accept button[type=submit]');
       await idle(m);
       await noBadToast(m, 'accept');
     }
@@ -222,7 +222,7 @@ await run('key-rotation', async () => {
     await view(m, 'keys');
     await m.page.waitForSelector('#form-accept', { timeout: 60000 });
     await checkAll(m.page, '#form-accept input[name=fp]:not(:checked)');
-    await m.page.click('#form-accept button');
+    await m.page.click('#form-accept button[type=submit]');
     await idle(m);
   }
   await until(a.page, () => document.querySelectorAll('.ceremony-later').length === 0 && /keys are ready/.test(document.querySelector('.step__title')?.textContent ?? ''), null, 240000);

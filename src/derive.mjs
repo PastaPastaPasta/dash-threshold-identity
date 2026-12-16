@@ -4,7 +4,7 @@ import { ed25519, x25519 } from '@noble/curves/ed25519.js';
 import { mnemonicToSeedSync, validateMnemonic } from '@scure/bip39';
 import { wordlist } from '@scure/bip39/wordlists/english.js';
 import { HDKey } from '@scure/bip32';
-import { hex, utf8, lengthPrefixed, sha256hex, assert } from './util.mjs';
+import { hex, utf8, lengthPrefixed, sha256hex, digest, assert } from './util.mjs';
 import { mod, bytesToScalar } from './bls.mjs';
 import { network as networkOf } from './networks.mjs';
 
@@ -39,6 +39,11 @@ export function participantKeys(seed) {
 export function fingerprint(authPub, transportPub) {
   const h = sha256hex(`dti-fingerprint|${authPub}|${transportPub}`).slice(0, 32).toUpperCase();
   return h.match(/.{4}/g).join('-');
+}
+
+export function groupFingerprint(room, participants) {
+  const roster = participants.map(({ name, fingerprint }) => [fingerprint, name]).sort();
+  return digest(['dti-group-fingerprint/v1', room, roster]).slice(0, 20).toUpperCase().match(/.{4}/g).join('-');
 }
 
 export function dkgCoefficients(seed, cid, slot, threshold) {

@@ -4,6 +4,7 @@ import { parseArgs } from 'node:util';
 import { Session } from './app.mjs';
 import { listRooms, loadRoom, exportBundle, importBundle } from './store.mjs';
 import { serveRelay } from './relay/node-server.mjs';
+import { fingerprint, groupFingerprint } from './derive.mjs';
 import { DEFAULT_KEYS } from './ceremony.mjs';
 import { jsonReplacer } from './util.mjs';
 
@@ -100,9 +101,11 @@ async function session(v, { needRoom = true } = {}) {
 
 const confirmCeremony = (yes) => async (c) => {
   console.error(`\nCeremony ${c.cid}\n  ${c.config.label} on ${c.config.network}, ${c.config.threshold}-of-${c.config.participants.length}`);
-  for (const p of c.config.participants) console.error(`  ${p.index}. ${p.name.padEnd(16)} ${p.authPub.slice(0, 16)}…`);
+  const participants = c.config.participants.map((p) => ({ ...p, fingerprint: fingerprint(p.authPub, p.transportPub) }));
+  for (const p of participants) console.error(`  ${p.index}. ${p.name.padEnd(16)} ${p.fingerprint}`);
+  console.error(`  Group fingerprint: ${groupFingerprint(c.config.room, participants)}`);
   for (const k of c.config.keys) console.error(`  key ${k.keyId}: ${k.slot} ${k.purpose}/${k.securityLevel}`);
-  console.error('Check every member\'s fingerprint with them out of band (dti status) before accepting.');
+  console.error('Check the names and compare the group fingerprint with everyone on a trusted call before accepting.');
   return yes || (await ask('Accept? [y/N] ')).toLowerCase() === 'y';
 };
 

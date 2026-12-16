@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { bls12_381 } from '@noble/curves/bls12-381.js';
 import { people, runCeremony, advance } from './helpers.mjs';
 import { reduce } from '../src/state.mjs';
-import { approve, combine, propose, recoverShares, hello, proposeCeremony } from '../src/participant.mjs';
+import { approve, combine, propose, recoverShares, hello, proposeCeremony, nextCeremonyStep } from '../src/participant.mjs';
 import { participantKeys, seedFromMnemonic } from '../src/derive.mjs';
 import { sealEnvelope } from '../src/envelope.mjs';
 import { verify, interpolatePublic, lagrangeAtZero, mod, g1, g1Hex, scalarToHex, DST } from '../src/bls.mjs';
@@ -235,4 +235,12 @@ test('junk from outsiders cannot crash the room or fake an execution', () => {
   const state = reduce(messages);
   assert.equal(state.proposals[pid].status, 'collecting');
   assert.equal(state.problems.filter((p) => /malformed proposal/.test(p.reason)).length, 2);
+});
+
+test('the ceremony must list my own transport key before I can accept', () => {
+  const { seed, keys } = ps[0];
+  const ceremony = structuredClone(base.state.ceremonies[base.cid]);
+  ceremony.config.participants[0].transportPub = 'ff'.repeat(32);
+  ceremony.accepts = {};
+  assert.throws(() => nextCeremonyStep(seed, keys, ROOM, { ceremonies: { [base.cid]: ceremony } }, base.cid), /transport key/);
 });
