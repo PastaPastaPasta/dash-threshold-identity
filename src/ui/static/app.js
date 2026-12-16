@@ -625,6 +625,7 @@ function factsOf(intent, { full = false, derived = null } = {}) {
 }
 
 function plainError(text) {
+  if (text?.includes('(ChainLock recovery failed:')) return 'The InstantSend proof was rejected. ChainLock recovery also failed. The funder can retry this proposal with the same funds.';
   const m = String(text).match(/balance (\d+) required (\d+)/);
   if (m) return `The identity has ${dashOfCredits(m[1])} ${platform.unit ?? unit(identity()?.network ?? ceremony()?.network)}; this needs ${dashOfCredits(m[2])}.`;
   if (/nonce/i.test(text)) return 'Platform refused it because another transaction already used its nonce. Propose it again.';
