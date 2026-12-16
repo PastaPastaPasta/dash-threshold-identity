@@ -1,4 +1,4 @@
-import { seedFromMnemonic, participantKeys, kdf, fingerprint } from './derive.mjs';
+import { seedFromMnemonic, participantKeys, kdf, fingerprint, groupFingerprint } from './derive.mjs';
 import { reduce } from './state.mjs';
 import * as participant from './participant.mjs';
 import { DEFAULT_KEYS, participantIndex } from './ceremony.mjs';
@@ -13,6 +13,7 @@ import { network as networkOf, roomNetwork, roomPrefix } from './networks.mjs';
 import { sha256hex, hex, assert, toPlain, getOwn, sleep, base64ToHex, canonical } from './util.mjs';
 
 const SNAPSHOT = /ExecutionNotProved|affected.?state/i;
+const STALE_INSTANT = /\b10513\b|InvalidInstantAssetLockProofSignature|instant lock proof signature is invalid/i;
 const CONSUMED = /already completely used/i;
 const DEAD_LOCK = /only has \d+ credits left|is trying to be replayed/i;
 
@@ -163,21 +164,26 @@ export class Session {
 
   status() {
     const s = this.state();
-    const shared = Object.values(s.hellos).find((h) => h.group && h.groupAt && roomNamedBy(this.data.room, h));
+    const members = Object.values(s.hellos);
+    const shared = members.find((h) => h.group && h.groupAt && roomNamedBy(this.data.room, h));
     return {
       group: shared?.group ?? null,
       room: this.data.room,
       relay: this.data.relay,
       me: this.whoami(),
-      members: Object.values(s.hellos).map((h) => ({ name: h.name, authPub: h.authPub, fingerprint: h.fingerprint, me: h.authPub === this.keys.authPub, funding: h.funding ?? null })),
-      ceremonies: Object.values(s.ceremonies).map((c) => ({
-        cid: c.cid, label: c.config.label, network: c.config.network, threshold: c.config.threshold, status: c.status,
-        participants: c.config.participants.map((p) => ({ index: p.index, name: p.name, fingerprint: fingerprint(p.authPub, p.transportPub), accepted: Object.hasOwn(c.accepts, p.index), committed: Object.hasOwn(c.commits, p.index), revealed: Object.hasOwn(c.reveals, p.index), completed: Object.hasOwn(c.completes, p.index) })),
-        myIndex: participantIndex(c.config, this.keys.authPub),
-        keys: c.result ? Object.fromEntries(Object.entries(c.result.keys).map(([slot, k]) => [slot, { keyId: k.keyId, purpose: k.purpose, securityLevel: k.securityLevel, groupPublicKey: k.groupPublicKey }])) : null,
-        problems: [...c.problems, ...(c.status === 'complete' ? [] : c.complaints)],
-        warnings: c.warnings,
-      })),
+      groupFingerprint: groupFingerprint(this.data.room, members),
+      members: members.map((h) => ({ name: h.name, authPub: h.authPub, fingerprint: h.fingerprint, me: h.authPub === this.keys.authPub, funding: h.funding ?? null })),
+      ceremonies: Object.values(s.ceremonies).map((c) => {
+        const participants = c.config.participants.map((p) => ({ index: p.index, name: p.name, fingerprint: fingerprint(p.authPub, p.transportPub), accepted: Object.hasOwn(c.accepts, p.index), committed: Object.hasOwn(c.commits, p.index), revealed: Object.hasOwn(c.reveals, p.index), completed: Object.hasOwn(c.completes, p.index) }));
+        return {
+          cid: c.cid, label: c.config.label, network: c.config.network, threshold: c.config.threshold, status: c.status,
+          participants, groupFingerprint: groupFingerprint(this.data.room, participants),
+          myIndex: participantIndex(c.config, this.keys.authPub),
+          keys: c.result ? Object.fromEntries(Object.entries(c.result.keys).map(([slot, k]) => [slot, { keyId: k.keyId, purpose: k.purpose, securityLevel: k.securityLevel, groupPublicKey: k.groupPublicKey }])) : null,
+          problems: [...c.problems, ...(c.status === 'complete' ? [] : c.complaints)],
+          warnings: c.warnings,
+        };
+      }),
       identities: this.identities(s),
       proposals: Object.values(s.proposals).sort((a, b) => a.at.localeCompare(b.at)).map((p) => this.proposalSummary(s, p)),
       invalidMessages: s.invalid.length,
@@ -372,39 +378,54 @@ export class Session {
         latest[key(keyIndex)] = rec;
       });
     }
-    if ((rec.state === 'built' || rec.state === 'broadcast') && rec.rawtx) {
-      const known = await core.fetchTx(network, rec.txid);
-      if (!known) {
-        if (rec.state === 'broadcast') this.log(`asset lock ${rec.txid} is no longer known to the network; sending the same transaction again`);
-        try {
-          await core.broadcastRaw(network, rec.rawtx);
-        } catch (e) {
-          if (!(await core.fetchTx(network, rec.txid)) && /missing|spent|conflict|rejected|input/i.test(e.message)) {
-            rec.abandoned = e.message.slice(0, 300);
-            save();
-            throw new Error(`asset lock ${rec.txid} was rejected and set aside (${rec.abandoned}); run the command again to build a new one`);
+    let feed;
+    try {
+      if ((rec.state === 'built' || rec.state === 'broadcast') && rec.rawtx) {
+        const known = await core.fetchTx(network, rec.txid);
+        if (!(known?.blockheight > 0) && !known?.txlock) feed = await core.watchAssetLock(network, rec);
+        if (!known) {
+          if (rec.state === 'broadcast') this.log(`asset lock ${rec.txid} is no longer known to the network; sending the same transaction again`);
+          try {
+            await core.broadcastRaw(network, rec.rawtx);
+          } catch (e) {
+            if (!(await core.fetchTx(network, rec.txid)) && /missing|spent|conflict|rejected|input/i.test(e.message)) {
+              rec.abandoned = e.message.slice(0, 300);
+              save();
+              throw new Error(`asset lock ${rec.txid} was rejected and set aside (${rec.abandoned}); run the command again to build a new one`);
+            }
+            if (rec.state === 'built') throw new Error(`could not broadcast asset lock ${rec.txid} yet (${e.message.slice(0, 200)}); run the command again to retry it`);
+            this.log(`sending asset lock ${rec.txid} again failed (${e.message.slice(0, 200)}); waiting for it anyway`);
           }
-          if (rec.state === 'built') throw new Error(`could not broadcast asset lock ${rec.txid} yet (${e.message.slice(0, 200)}); run the command again to retry it`);
-          this.log(`sending asset lock ${rec.txid} again failed (${e.message.slice(0, 200)}); waiting for it anyway`);
+        }
+        if (rec.state === 'built') {
+          rec.state = 'broadcast';
+          save();
+          this.log(`asset lock ${rec.txid} broadcast (${rec.duffs} duffs${rec.fee === undefined ? '' : `, fee ${rec.fee}`})`);
         }
       }
-      if (rec.state === 'built') {
-        rec.state = 'broadcast';
+      if (rec.state !== 'chainlocked' && rec.state !== 'instantlocked') {
+        const lock = await core.waitForAssetLock(network, () => this.sdk(network), rec.txid, { feed, onWait: (m) => this.log(m) });
+        Object.assign(rec, lock);
         save();
-        this.log(`asset lock ${rec.txid} broadcast (${rec.duffs} duffs${rec.fee === undefined ? '' : `, fee ${rec.fee}`})`);
       }
-    }
-    if (rec.state !== 'chainlocked') {
-      const sdk = await this.sdk(network);
-      const lock = await core.waitForChainLock(network, sdk, rec.txid, { onWait: (m) => this.log(m) });
-      Object.assign(rec, { coreChainLockedHeight: lock.coreChainLockedHeight, height: lock.height, state: 'chainlocked' });
-      save();
+    } finally {
+      feed?.close();
     }
     const mark = (field, value) => {
       rec[field] = value;
       save();
     };
     return { ...rec, markProposed: (by) => mark('proposedBy', by), markUsed: (by) => mark('usedBy', by) };
+  }
+
+  openRegistration({ txid, vout }, keys, chainOnly = false) {
+    return Object.values(this.state().proposals).findLast((p) => {
+      if (p.from !== this.keys.authPub || !['collecting', 'ready'].includes(p.status)) return false;
+      const i = p.body.intent;
+      const a = i?.assetLockProof;
+      return i?.type === 'identity-create' && a?.txid === txid && a.vout === vout
+        && (!chainOnly || a.coreChainLockedHeight !== undefined) && canonical(i.keys) === canonical(keys);
+    });
   }
 
   async proposeIdentityCreate({ cid, duffs, index, newLock = false, confirmMainnet = false }) {
@@ -415,11 +436,7 @@ export class Session {
     const lock = await this.assetLock(network, { duffs, kind: 'registration', index, newLock, confirmMainnet });
     const keys = Object.values(c.result.keys).map((k) => intentKey(c.cid, k.slot, k));
     await this.sync();
-    const existing = Object.values(this.state().proposals).find((p) => {
-      const i = p.body.intent;
-      const a = i?.assetLockProof;
-      return p.from === this.keys.authPub && (p.status === 'collecting' || p.status === 'ready') && i?.type === 'identity-create' && a?.txid === lock.txid && a?.vout === lock.vout && canonical(i.keys) === canonical(keys);
-    });
+    const existing = this.openRegistration(lock, keys);
     if (existing) {
       this.log(`proposal ${existing.id.slice(0, 12)} already uses asset lock ${lock.txid}; not proposing it again`);
       lock.markProposed(existing.id);
@@ -427,7 +444,10 @@ export class Session {
     }
     const intent = {
       type: 'identity-create',
-      assetLockProof: { coreChainLockedHeight: lock.coreChainLockedHeight, txid: lock.txid, vout: lock.vout, keyIndex: lock.index, funder: this.keys.authPub },
+      assetLockProof: {
+        txid: lock.txid, vout: lock.vout, keyIndex: lock.index, funder: this.keys.authPub,
+        ...(lock.instantLock ? { instantLock: lock.instantLock, rawtx: lock.rawtx } : { coreChainLockedHeight: lock.coreChainLockedHeight }),
+      },
       keys,
       userFeeIncrease: 0,
     };
@@ -597,7 +617,19 @@ export class Session {
       }
       if (!result.confirmed) Object.assign(result, { ok: false, error: 'broadcast returned, but a proved read does not show the change' });
     }
-    if (!result.ok && intent.type === 'identity-create') result.error = `${result.error} (asset lock ${intent.assetLockProof.txid}:${intent.assetLockProof.vout}; if Platform keeps refusing it, propose again with a new lock)`;
+    if (!result.ok && intent.type === 'identity-create' && intent.assetLockProof.instantLock && STALE_INSTANT.test(result.error)) {
+      try {
+        const { txid, vout, keyIndex, funder } = intent.assetLockProof;
+        const { coreChainLockedHeight } = await core.waitForAssetLock(p.body.network, () => sdk, txid);
+        await this.sync();
+        const replacement = this.openRegistration(intent.assetLockProof, intent.keys, true)
+          ?? await this.propose(p.body.network, { ...intent, assetLockProof: { txid, vout, keyIndex, funder, coreChainLockedHeight } }, p.body.note);
+        result.replacement = replacement.id;
+        result.error = 'The InstantSend proof expired or was invalid. Sign the replacement proposal for the same funds using a ChainLock.';
+      } catch (e) {
+        result.error += ` (ChainLock recovery failed: ${errorText(e)})`;
+      }
+    } else if (!result.ok && intent.type === 'identity-create') result.error = `${result.error} (asset lock ${intent.assetLockProof.txid}:${intent.assetLockProof.vout}; if Platform keeps refusing it, propose again with a new lock)`;
     result.signers = Object.fromEntries(Object.entries(signatures).map(([k, v]) => [k, v.signers]));
     await this.post([participant.recordBroadcast(this.keys, this.data.room, p.id, result)]);
     return { id: p.id, ...result, derived: p.body.derived };
@@ -606,11 +638,13 @@ export class Session {
   async topUp({ identityId, duffs, index, newLock = false, confirmMainnet = false }) {
     await this.sync();
     const id = this.identity(identityId);
-    const sdk0 = await this.sdk(id.network);
-    assert(await retry(() => sdk0.identities.fetch(id.identityId)), `identity ${id.identityId} does not exist on ${id.network}`);
-    const lock = await this.assetLock(id.network, { duffs, kind: 'topup', index, newLock, confirmMainnet });
-    const st = await core.topUpTransition({ network: id.network, seed: this.seed, index: lock.index, identityId: id.identityId, proof: { coreChainLockedHeight: lock.coreChainLockedHeight, txid: lock.txid, vout: lock.vout } });
     const sdk = await this.sdk(id.network);
+    assert(await retry(() => sdk.identities.fetch(id.identityId)), `identity ${id.identityId} does not exist on ${id.network}`);
+    const lock = await this.assetLock(id.network, { duffs, kind: 'topup', index, newLock, confirmMainnet });
+    const send = async (proof) => {
+      const st = await core.topUpTransition({ network: id.network, seed: this.seed, index: lock.index, identityId: id.identityId, proof });
+      await sdk.stateTransitions.broadcastAndWait(st);
+    };
     const before = (await retry(() => sdk.identities.balance(id.identityId))) ?? 0n;
     const what = `asset lock ${lock.txid} (${lock.duffs} duffs, top-up key ${lock.index})`;
     const cli = `dti identity topup --identity ${id.identityId} --index ${lock.index}${id.network === 'mainnet' ? ' --confirm-mainnet' : ''}`;
@@ -629,7 +663,11 @@ export class Session {
       return null;
     };
     try {
-      await sdk.stateTransitions.broadcastAndWait(st);
+      await send(lock).catch(async (e) => {
+        if (!lock.instantLock || !STALE_INSTANT.test(errorText(e))) throw e;
+        const chain = await core.waitForAssetLock(id.network, () => sdk, lock.txid);
+        await send({ ...chain, txid: lock.txid, vout: lock.vout });
+      });
     } catch (e) {
       const text = errorText(e);
       if (CONSUMED.test(text)) {

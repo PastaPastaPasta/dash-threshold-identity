@@ -42,7 +42,7 @@ await step('mainnet-group-and-keys', async () => {
     await view(m, 'keys');
     await m.page.waitForSelector('#form-accept', { timeout: 60000 });
     await checkAll(m.page, '#form-accept input[name=fp]:not(:checked)');
-    await m.page.click('#form-accept button');
+    await m.page.click('#form-accept button[type=submit]');
     await idle(m);
     await noBadToast(m, 'accept');
   }

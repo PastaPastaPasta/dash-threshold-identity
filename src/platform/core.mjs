@@ -1,6 +1,7 @@
 import dashcore from '@dashevo/dashcore-lib';
 import { coreKey, coreFundingPath, assetLockRegistrationPath, assetLockTopUpPath } from '../derive.mjs';
-import { assert, hex, sleep } from '../util.mjs';
+import { assert, hex, isHex, unhex } from '../util.mjs';
+import { openInstantLock } from './instant-lock.mjs';
 import { sdkModule, retry } from './sdk.mjs';
 
 const { PrivateKey, Transaction, Script, Opcode, Address } = dashcore;
@@ -151,25 +152,57 @@ export function buildAssetLock({ network, funding, utxoList, creditAddress, duff
   return { txid: tx.id, rawtx: tx.serialize(true), fee };
 }
 
-export async function waitForChainLock(network, sdk, txid, { timeoutMs = 20 * 60 * 1000, onWait } = {}) {
-  const start = Date.now();
-  while (Date.now() - start < timeoutMs) {
-    const tx = await fetchTx(network, txid).catch(() => undefined);
-    const height = tx?.blockheight > 0 ? tx.blockheight : null;
-    if (tx === undefined) {
-      onWait?.('Insight did not answer; retrying');
-    } else if (height) {
-      const status = await retry(() => sdk.system.status());
-      const j = status.toJSON();
-      const locked = Number(j.chain?.coreChainLockedHeight ?? 0);
-      if (locked >= height) return { height, coreChainLockedHeight: locked };
-      onWait?.(`mined at ${height}, Platform chain-locked height ${locked}`);
-    } else {
-      onWait?.('waiting for the asset lock to be mined');
+function checkInstantLock({ txid, rawtx, vout, instantLock }) {
+  assert(isHex(rawtx) && isHex(instantLock) && instantLock.startsWith('01'), 'bad InstantSend proof');
+  const tx = new Transaction(rawtx);
+  assert(tx.hash === txid && tx.serialize(true) === rawtx && tx.type === Transaction.TYPES.TRANSACTION_ASSET_LOCK && tx.extraPayload.creditOutputs[vout], 'wrong asset lock transaction or output');
+  const count = dashcore.encoding.BufferWriter.varintBufNum(tx.inputs.length);
+  const size = 1 + count.length + 36 * tx.inputs.length + 32 + 32 + 96;
+  assert(instantLock.length === 2 * size && instantLock.startsWith(hex(count), 2), 'InstantSend input count does not match the transaction');
+  const lock = dashcore.InstantLock.fromHex(instantLock);
+  assert(lock.version === 1 && lock.txid === txid && lock.toString() === instantLock && lock.inputs.length === tx.inputs.length && lock.inputs.every(({ outpointHash, outpointIndex }, i) =>
+    outpointHash === hex(tx.inputs[i].prevTxId) && outpointIndex === tx.inputs[i].outputIndex), 'InstantSend lock does not match the transaction');
+}
+
+export function buildAssetLockProof(m, proof) {
+  if (proof.instantLock === undefined) return m.AssetLockProof.createChainAssetLockProof(proof.coreChainLockedHeight, new m.OutPoint(proof.txid, proof.vout));
+  checkInstantLock(proof);
+  return m.AssetLockProof.createInstantAssetLockProof(unhex(proof.instantLock), unhex(proof.rawtx), proof.vout);
+}
+
+export function watchAssetLock(network, rec) {
+  return openInstantLock(network, rec, (instantLock) => {
+    try {
+      checkInstantLock({ ...rec, instantLock });
+      return true;
+    } catch {
+      return false;
     }
-    await sleep(10000);
+  });
+}
+
+async function chainProof(network, sdk, txid) {
+  const tx = await fetchTx(network, txid).catch(() => null);
+  const height = tx?.blockheight;
+  if (!(height > 0)) return null;
+  const status = await retry(async () => (await sdk()).system.status());
+  const locked = Number(status.toJSON().chain?.coreChainLockedHeight ?? 0);
+  return locked >= height ? { state: 'chainlocked', height, coreChainLockedHeight: locked } : null;
+}
+
+export async function waitForAssetLock(network, sdk, txid, { timeoutMs = 20 * 60 * 1000, onWait, feed } = {}) {
+  const start = Date.now();
+  const first = (task) => feed ? Promise.race([task, feed.proof.then((proof) => proof ?? task)]) : task;
+  while (Date.now() - start < timeoutMs) {
+    const proof = await first(chainProof(network, sdk, txid));
+    if (proof) return proof;
+    onWait?.('waiting for confirmation of the asset lock');
+    let timer;
+    const lock = await first(new Promise((resolve) => { timer = setTimeout(resolve, 10000); }));
+    clearTimeout(timer);
+    if (lock) return lock;
   }
-  throw new Error(`asset lock ${txid} was not chain-locked within ${timeoutMs / 60000} minutes`);
+  throw new Error(`asset lock ${txid} was not confirmed within ${timeoutMs / 60000} minutes`);
 }
 
 export async function signWithAssetLockKey(st, keyPair) {
@@ -181,7 +214,7 @@ export async function signWithAssetLockKey(st, keyPair) {
 export async function topUpTransition({ network, seed, index, identityId, proof }) {
   const m = await sdkModule();
   const key = topUpKey(seed, network, index);
-  const assetLockProof = m.AssetLockProof.createChainAssetLockProof(proof.coreChainLockedHeight, new m.OutPoint(proof.txid, proof.vout));
+  const assetLockProof = buildAssetLockProof(m, proof);
   const st = new m.IdentityTopUpTransition({ assetLockProof, identityId }).toStateTransition();
   return signWithAssetLockKey(st, key);
 }

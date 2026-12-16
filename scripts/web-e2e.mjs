@@ -10,6 +10,7 @@
 //   OUT       output directory for screenshots and the log
 //   INSECURE_TLS=1 accepts the self-signed certificates of a local dashmate network
 //   On local, the browser is granted local-network access so a public page can reach 127.0.0.1
+import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { chromium } from 'playwright';
 
@@ -91,6 +92,9 @@ for (const m of [b, c]) {
   log(m.name, 'joined');
 }
 await until(a.page, () => document.querySelectorAll('.person').length === 3, null, 60000);
+const fingerprint = await a.page.textContent('.group-fp');
+const roster = await a.page.locator('.person .fp').allTextContents();
+assert.match(fingerprint, /^[0-9A-F]{4}(-[0-9A-F]{4}){4}$/);
 await checkAll(a.page, '[data-action=verify]:not(:checked)');
 await shot(a, 'members');
 
@@ -101,8 +105,11 @@ await idle(a.page);
 for (const m of members) {
   if (m !== a) await view(m, 'keys');
   await m.page.waitForSelector('#form-accept', { timeout: 60000 });
+  assert.equal(await m.page.textContent('#form-accept .group-fp'), fingerprint);
+  assert.deepEqual(await m.page.locator('#form-accept .person .fp').allTextContents(), roster);
+  assert.equal(await m.page.locator('#form-accept .seat__you').count(), 1);
   await checkAll(m.page, '#form-accept input[name=fp]:not(:checked)');
-  await m.page.click('#form-accept button');
+  await m.page.click('#form-accept button[type=submit]');
   await idle(m.page);
   await failIfToastBad(m, 'accept');
   log(m.name, 'accepted');

@@ -44,7 +44,7 @@ let topping = false;
 let netStatus = null;
 let idInfo = null;
 let idLoading = false;
-const verified = new Set();
+let verifiedGroup = null;
 const mismatched = new Set();
 
 const toast = $('#toast');
@@ -297,7 +297,7 @@ function membersView() {
   const list = members();
   const me = myself();
   const alone = list.length < 2;
-  const allChecked = list.filter((m) => !m.me).every((m) => verified.has(m.authPub)) && !list.some((m) => mismatched.has(m.authPub));
+  const canCheck = !alone && !ceremony() && !readOnly() && me?.fingerprint === state.me.fingerprint;
   return `<section class="step">
     <h2 class="step__title">Members</h2>
     <p class="step__lede">Everyone who will hold the identity joins this group from their own device, with their own seed phrase.</p>
@@ -309,21 +309,13 @@ function membersView() {
       <p class="note">This page runs on this computer, so a link would only work here. Each member pastes the group id into "Join a group" on their own copy of this page.</p>` : `<div class="dh-actions"><button class="dh-btn dh-btn--primary" data-action="copy-invite">Copy invite link</button></div>
       <p class="invite"><code>${esc(inviteText())}</code></p>
       <p class="groupid">Or share the group id <code>${esc(state.room)}</code> <button class="dh-btn dh-btn--sm" data-action="copy-room">Copy group id</button></p>`}
-    </div>` : `<p>Each member has a fingerprint made from their keys. Read yours aloud on a call, and check everyone else's against what they read. Mark each one when it matches; a wrong fingerprint means someone else joined under that name.</p>
-    <ul class="people">
-      ${list.map((m) => `<li class="person${m.me ? ' person--me' : ''}">
-        <span class="seat__disc" aria-hidden="true">${esc(m.name.slice(0, 1).toUpperCase())}</span>
-        <span class="person__name">${esc(m.name)}${m.me ? ' <span class="seat__you">you</span>' : ''}</span>
-        <code class="fp${m.me ? ' fp--mine' : ''}">${esc(m.fingerprint)}</code>
-        ${m.me ? '<span class="person__check">Read this one aloud</span>' : `<span class="person__check person__check--pair"><label class="dh-check pill"><input type="checkbox" data-action="verify" data-key="${esc(m.authPub)}"${verified.has(m.authPub) ? ' checked' : ''}> Confirm match</label> <button class="dh-btn dh-btn--sm pill${mismatched.has(m.authPub) ? ' pill--bad' : ''}" data-action="mismatch" data-key="${esc(m.authPub)}">Report mismatch</button></span>`}
-        ${mismatched.has(m.authPub) ? `<div class="dh-notice dh-notice--error person__stop"><p><strong>Stop: don't make keys with ${esc(m.name)} yet.</strong> Ask ${esc(m.name)} to read the fingerprint again over a channel you trust, such as a video call. If it still differs, someone else joined under that name: start a new group and invite the others again.</p></div>` : ''}
-      </li>`).join('')}
-    </ul>
-    ${!ceremony() && !readOnly() ? `<div class="dh-actions">
-      <button class="dh-btn dh-btn--primary" data-action="view" data-view="keys"${allChecked ? '' : ' disabled aria-describedby="fp-note"'}>All fingerprints match, continue</button>
     </div>` : ''}
-    <p class="note">If a fingerprint doesn't match, stop here. Ask that member to read it again; if it still differs, someone else may have joined under their name, so start a new group without them.</p>
-    ${!allChecked ? `<p class="note" id="fp-note"><strong>${list.filter((m) => !m.me && !verified.has(m.authPub)).length} of ${list.length - 1} fingerprints left to check.</strong> Accepting the key ceremony asks for every one of them.</p>` : ''}`}
+    ${list.length ? `<div class="panel">
+      ${fingerprints(list, state.groupFingerprint, canCheck)}
+      ${canCheck ? `<div class="dh-actions">
+        <button class="dh-btn dh-btn--primary" data-action="view" data-view="keys"${verifiedGroup === state.groupFingerprint ? '' : ' disabled'}>Continue to group keys</button>
+      </div>` : ''}
+    </div>` : ''}
     ${me ? '' : '<p class="note">You have not joined this group yet.</p>'}
     ${platform.hosted ? networkPanel() : ''}
   </section>`;
@@ -360,7 +352,8 @@ function ceremonyPanel(c, title) {
     <h2 class="step__title">${esc(title)}</h2>
     <p class="step__lede">${esc(c.label)}. ${c.threshold} of ${c.participants.length} would sign with these keys, for example after a key rotation.</p>
     ${seats(c.participants.map((p) => ({ ...p, me: p.index === c.myIndex })), { filled: (p) => p.accepted, label: (p) => (p.completed ? 'done' : p.accepted ? 'accepted' : 'not yet') })}
-    ${me && !me.accepted ? (readOnly() ? readOnlyNote() : acceptPanel(c)) : `<div class="waiting" role="status"><span class="dh-spin" aria-hidden="true"></span><p>${wait ? `Waiting for ${esc(names(wait.missing))} to ${esc(wait.what)}.` : 'Finishing.'}</p></div>${reminder(wait, c)}`}
+    ${me && !me.accepted ? (readOnly() ? readOnlyNote() : '') : `<div class="waiting" role="status"><span class="dh-spin" aria-hidden="true"></span><p>${wait ? `Waiting for ${esc(names(wait.missing))} to ${esc(wait.what)}.` : 'Finishing.'}</p></div>${reminder(wait, c)}`}
+    ${ceremonyFingerprints(c)}
   </section>`;
 }
 
@@ -378,7 +371,7 @@ function ceremonyForm(list, t, rotation = null) {
         ${platform.networks.length > 1 ? `<div class="dh-field"><label class="dh-field__label" for="ceremony-network">Network</label><select class="dh-select" id="ceremony-network" name="network">${platform.networks.map((n) => `<option${rotation && n === identity()?.network ? ' selected' : ''}>${esc(n)}</option>`).join('')}</select></div>` : ''}
         <details class="dh-disclosure" id="d-keylayout"><summary><span>Key layout (advanced)</span></summary><p class="dh-field__help">${rotation ? `The new master, critical, document and transfer keys get numbers ${rotation[0].keyId} to ${rotation.at(-1).keyId}, after the keys the group already has.` : 'Leave empty for the standard four keys: master, critical, document and transfer.'}</p><textarea class="dh-textarea dh-input--mono" id="ceremony-keys" name="keys" rows="6">${rotation ? esc(JSON.stringify(rotation, null, 1)) : ''}</textarea></details>
         <div class="dh-actions"><button class="dh-btn dh-btn--primary">Propose the key ceremony</button>${rotation ? '<button type="button" class="dh-btn dh-btn--quiet" data-action="cancel-ceremony">Cancel</button>' : ''}</div>
-        <p class="note">Every member then confirms the fingerprints and accepts. The rest runs by itself while their pages are open.</p>
+        <p class="note">Each member checks the group fingerprint and accepts. The rest runs by itself while their pages are open.</p>
       </form>`;
 }
 
@@ -413,27 +406,43 @@ function keysViewFor(c) {
     ${done && missing.length ? `<div class="dh-notice dh-notice--warn"><p><strong>These keys are not on the identity yet.</strong> Propose "Change keys" to add them; the same proposal can disable the old keys.</p><div class="dh-actions"><button class="dh-btn dh-btn--primary" data-action="rotate" data-cid="${esc(c.cid)}">Propose adding them</button></div></div>` : ''}
     ${done ? `<div class="dh-actions">${missing.length ? '' : `<button class="dh-btn dh-btn--primary" data-action="view" data-view="${id ? 'proposals' : 'identity'}">${id ? 'Go to proposals' : 'Continue to the identity'}</button>`}${id && !readOnly() && !laterCeremony() ? '<button class="dh-btn" data-action="new-ceremony">Make new group keys</button>' : ''}</div>
       <details class="dh-disclosure" id="d-pubkeys"><summary><span>Group public keys</span></summary>${keyTable(Object.entries(c.keys ?? {}).map(([slot, k]) => ({ slot, ...k })))}</details>`
-      : me && !me.accepted ? (readOnly() ? readOnlyNote() : acceptPanel(c))
+      : me && !me.accepted ? (readOnly() ? readOnlyNote() : '')
       : `<div class="waiting" role="status"><span class="dh-spin" aria-hidden="true"></span><p>${wait ? `Waiting for ${esc(names(wait.missing))} to ${esc(wait.what)}.` : 'Finishing.'} ${me ? 'Your part runs by itself while this page is open.' : ''}</p></div>${reminder(wait, c)}`}
+    ${done && laterCeremony() ? '' : ceremonyFingerprints(c)}
     ${c.warnings?.length ? `<details class="dh-disclosure" id="d-warnings"><summary><span>${c.warnings.length} warnings</span></summary><pre>${esc(JSON.stringify(c.warnings, null, 1))}</pre></details>` : ''}
     <details class="dh-disclosure" id="cid-${esc(c.cid.slice(0, 16))}"><summary><span>Ceremony details</span></summary><p class="note">Ceremony <code>${esc(c.cid)}</code></p></details>
   </section>`;
 }
 
-function acceptPanel(c) {
-  const others = c.participants.filter((p) => p.index !== c.myIndex);
-  const flagged = others.filter((p) => mismatched.has(members().find((x) => x.fingerprint === p.fingerprint)?.authPub));
-  if (flagged.length) return `<div class="dh-notice dh-notice--error"><p><strong>You reported that ${esc(flagged.map((p) => p.name).join(', '))}'s fingerprint doesn't match.</strong> Don't accept this ceremony. Recheck over a channel you trust; if it still differs, start a new group without them. If it was a mistake, confirm the match on Members.</p></div>`;
-  return `<form class="panel" id="form-accept" data-form="accept" data-cid="${esc(c.cid)}">
-    <h3 class="panel__title">Confirm the members, then accept</h3>
-    <p>Check each fingerprint against what its owner reads to you. Accept only if all of them match.</p>
-    <ul class="people people--compact">
-      ${others.map((p) => {
-        const m = members().find((x) => x.fingerprint === p.fingerprint);
-        return `<li class="person"><span class="person__name">${esc(p.name)}</span><code class="fp">${esc(p.fingerprint)}</code><label class="dh-check person__check"><input type="checkbox" id="fp-${esc(c.cid.slice(0, 16))}-${p.index}" name="fp" value="${esc(m?.authPub ?? p.fingerprint)}" required${verified.has(m?.authPub ?? p.fingerprint) ? ' checked' : ''}> Matches</label></li>`;
-      }).join('')}
+function fingerprints(list, code, confirm) {
+  const mine = list.find((p) => p.me);
+  const wrongKey = mine && mine.fingerprint !== state.me.fingerprint;
+  const mismatch = mismatched.has(code);
+  return `<h3 class="panel__title">Group fingerprint</h3>
+    <code class="group-fp">${esc(code)}</code>
+    ${code !== state.groupFingerprint ? '<p class="note">This ceremony has a different roster from Members. Compare the code on Group keys with everyone listed here.</p>' : ''}
+    ${list.length < 2 ? '<p>The code changes as people join. Wait for everyone before comparing it.</p>' : confirm ? '<p>Check the names below. On a trusted call, confirm everyone sees this same code. It covers every name and fingerprint.</p>' : ''}
+    <ul class="people">
+      ${list.slice().sort((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : a.fingerprint.localeCompare(b.fingerprint)).map((p) => `<li class="person">
+        <span class="person__name">${esc(p.name)}${p.me ? ' <span class="seat__you">you</span>' : ''}</span>
+        <code class="fp">${esc(p.fingerprint)}</code>
+      </li>`).join('')}
     </ul>
-    <div class="dh-actions"><button class="dh-btn dh-btn--primary">Accept and make my key share</button></div>
+    ${wrongKey ? '<p class="dh-notice dh-notice--error">Your listed fingerprint differs from your own key. Stop and check the group with the other members.</p>' : ''}
+    ${confirm ? `<div class="dh-actions fp-check">
+      <label class="dh-check"><input type="checkbox" data-action="verify" name="fp" value="${esc(code)}" required${verifiedGroup === code ? ' checked' : ''}> Everyone confirmed this code</label>
+      <button type="button" class="dh-btn dh-btn--link" data-action="mismatch" data-key="${esc(code)}">Report mismatch</button>
+    </div>` : ''}
+    ${mismatch ? '<p class="dh-notice dh-notice--error">Stop here. Check the names and individual fingerprints together. If the group codes still differ, start a new group and invite everyone again.</p>' : ''}`;
+}
+
+function ceremonyFingerprints(c) {
+  const list = c.participants.map((p) => ({ ...p, me: p.index === c.myIndex }));
+  const confirm = list.some((p) => p.me && !p.accepted && p.fingerprint === state.me.fingerprint) && !readOnly();
+  if (!confirm) return `<div class="panel">${fingerprints(list, c.groupFingerprint, false)}</div>`;
+  return `<form class="panel" id="form-accept" data-form="accept" data-cid="${esc(c.cid)}">
+    ${fingerprints(list, c.groupFingerprint, confirm)}
+    <div class="dh-actions"><button type="submit" class="dh-btn dh-btn--primary"${verifiedGroup === c.groupFingerprint ? '' : ' disabled'}>Accept and make my key share</button></div>
   </form>`;
 }
 
@@ -512,7 +521,7 @@ function topUpForm(id) {
       ${net === 'testnet' ? '<p><a class="dh-link" href="https://faucet.dashhq.org/?network=testnet" target="_blank" rel="noopener noreferrer">Get testnet DASH from the faucet ↗</a></p>' : ''}
       <div class="dh-field"><label class="dh-field__label" for="topup-amount">Amount to add</label>
         <div class="dh-input-group"><input class="dh-input" id="topup-amount" name="amount" inputmode="decimal" autocomplete="off" required><span class="dh-input-group__addon">${unit(net)}</span></div>
-        <p class="dh-field__help">At least 0.001 ${unit(net)}. A small network fee is added. Adding funds waits for the next block, usually a few minutes and sometimes ten or more; keep this page open. If the page closes first, the locked ${unit(net)} stays yours and can be added with the command-line tool and the same phrase: join this group with <code>dti room join</code>, find the lock with <code>dti fund locks --network ${esc(net)}</code>, then run <code>dti identity topup --identity ${esc(id.identityId)} --index N${net === 'mainnet' ? ' --confirm-mainnet' : ''}</code>.</p></div>
+        <p class="dh-field__help">At least 0.001 ${unit(net)}. A small network fee is added. ${lockHelp(net)} If the page closes first, the locked ${unit(net)} stays yours and can be added with the command-line tool and the same phrase: join this group with <code>dti room join</code>, find the lock with <code>dti fund locks --network ${esc(net)}</code>, then run <code>dti identity topup --identity ${esc(id.identityId)} --index N${net === 'mainnet' ? ' --confirm-mainnet' : ''}</code>.</p></div>
       <div class="dh-actions"><button class="dh-btn dh-btn--primary">Lock and add funds</button><button type="button" class="dh-btn dh-btn--quiet" data-action="cancel-topup">Cancel</button></div>
     </form>`;
 }
@@ -525,7 +534,7 @@ function fundForm(net, f, enough, fresh = false) {
       <details class="dh-disclosure" id="fund-advanced"${fresh ? ' open' : ''}><summary><span>Earlier locks</span></summary><p>If an earlier lock of yours was never used, for example because the page closed while it waited, that lock is used instead, at its own amount.</p>
       <label class="dh-check"><input type="checkbox" name="newLock"${fresh ? ' checked' : ''}> Lock new funds even if an earlier unused lock is found</label></details>
       <div class="dh-actions"><button class="dh-btn${f && !enough ? '' : ' dh-btn--primary'}"${f && !enough ? ' aria-describedby="fund-why"' : ''}>Lock and propose the identity</button>${f && !enough ? `<span class="dh-actions__note" id="fund-why">Your address holds ${esc(dashOfDuffs(f.duffs))} ${unit(net)}. Add ${unit(net)} first, unless an earlier unused lock of yours exists.</span>` : ''}</div>
-      <p class="note">The lock waits for the next block, usually a few minutes and sometimes ten or more. Keep this page open.</p>
+      <p class="note">${lockHelp(net)}</p>
     </form>`;
 }
 
@@ -616,6 +625,7 @@ function factsOf(intent, { full = false, derived = null } = {}) {
 }
 
 function plainError(text) {
+  if (text?.includes('(ChainLock recovery failed:')) return 'The InstantSend proof was rejected. ChainLock recovery also failed. The funder can retry this proposal with the same funds.';
   const m = String(text).match(/balance (\d+) required (\d+)/);
   if (m) return `The identity has ${dashOfCredits(m[1])} ${platform.unit ?? unit(identity()?.network ?? ceremony()?.network)}; this needs ${dashOfCredits(m[2])}.`;
   if (/nonce/i.test(text)) return 'Platform refused it because another transaction already used its nonce. Propose it again.';
@@ -710,7 +720,11 @@ function render() {
     const s = stepStatus();
     const active = view === 'new' ? 'proposals' : view ?? currentStep(s);
     const body = { members: membersView, keys: keysView, identity: identityView, proposals: proposalsView }[active]();
-    html = `${header()}<div class="layout">${rail(s, active)}<div class="stage">${state.invalidMessages ? `<p class="dh-notice dh-notice--warn">${state.invalidMessages} messages in this group failed their checks and were ignored.</p>` : ''}${body}</div></div>`;
+    const c = ceremony();
+    const showRoster = active === 'identity' || active === 'proposals'
+      || (active === 'keys' && (newCeremony || !c || c.status === 'failed') && !laterCeremony());
+    const roster = showRoster && members().length ? `<div class="panel group-roster">${fingerprints(members(), state.groupFingerprint, false)}</div>` : '';
+    html = `${header()}<div class="layout">${rail(s, active)}<div class="stage">${state.invalidMessages ? `<p class="dh-notice dh-notice--warn">${state.invalidMessages} messages in this group failed their checks and were ignored.</p>` : ''}${body}${roster}</div></div>`;
   }
   document.body.classList.toggle('is-busy', Boolean(busy));
   if (html === lastHtml) return;
@@ -801,7 +815,10 @@ function reviewDialog(r, offerSign) {
 
 /* ---------------------------------------------------------------- events */
 
-const LOCK_WAIT = 'Locking funds and waiting for the next block to confirm them, usually a few minutes and sometimes ten or more. Keep this page open.';
+const lockHelp = (net) => net !== 'local'
+  ? 'InstantSend can confirm the lock in seconds. If the proof is unavailable, we’ll wait for a ChainLock. Keep this page open.'
+  : 'Keep this page open while the network confirms the lock.';
+const LOCK_WAIT = 'Locking funds and checking for confirmation. Keep this page open.';
 const fund = (body) => act('Lock and propose the identity', () => api('POST', '/api/identity/create', body), { pending: LOCK_WAIT, done: 'Identity proposed. The others can sign it now.' });
 const topUp = (body) => act('Add funds', async () => {
   const r = await api('POST', '/api/identity/topup', body);
@@ -812,12 +829,13 @@ const topUp = (body) => act('Add funds', async () => {
 }, { pending: LOCK_WAIT, done: 'Funds added to the identity' });
 const broadcast = (id, mainnet = false) => act('Broadcast', async () => {
   const r = await api('POST', '/api/execute', { id, confirmMainnet: mainnet });
+  if (r.replacement) await refresh();
   if (!r.ok) throw new Error(r.error);
   if (idInfo) idInfo.readAt = 0;
   return r;
 }, { pending: 'Combining the signatures and sending the transaction to Platform…', done: 'Done on Platform' });
 
-const enteredGroup = () => { view = null; picking = false; funding = null; newCeremony = false; topping = false; platform.invite = null; platform.inviteLabel = null; };
+const enteredGroup = () => { verifiedGroup = null; view = null; picking = false; funding = null; newCeremony = false; topping = false; platform.invite = null; platform.inviteLabel = null; };
 
 function formData(form) {
   return Object.fromEntries(new FormData(form).entries());
@@ -873,7 +891,8 @@ document.addEventListener('submit', (e) => {
       break;
     }
     case 'accept':
-      for (const box of form.querySelectorAll('input[name=fp]')) verified.add(box.value);
+      if (!f.fp || f.fp !== verifiedGroup) return;
+      verifiedGroup = null;
       act('Accept', () => api('POST', '/api/ceremony/advance', { cid: form.dataset.cid, accept: true }), { done: 'Accepted. Your part now runs by itself.' }).then(advanceCeremonies);
       break;
     case 'identity': {
@@ -939,14 +958,9 @@ document.addEventListener('submit', (e) => {
 
 document.addEventListener('change', (e) => {
   if (e.target.id === 'import' || e.target.id === 'import-start') importFile(e.target.files[0]);
-  if (e.target.name === 'fp') {
-    if (e.target.checked) { verified.add(e.target.value); mismatched.delete(e.target.value); }
-    else verified.delete(e.target.value);
-  }
   if (e.target.dataset?.action === 'verify') {
-    mismatched.delete(e.target.dataset.key);
-    if (e.target.checked) verified.add(e.target.dataset.key);
-    else verified.delete(e.target.dataset.key);
+    verifiedGroup = e.target.checked ? e.target.value : null;
+    mismatched.delete(e.target.value);
     lastHtml = '';
     render();
   }
@@ -962,11 +976,11 @@ document.addEventListener('click', (e) => {
     case 'view': toast.hidden = true; view = b.dataset.view; if (view === 'identity' && !funding) loadFunding(); render(); window.scrollTo({ top: 0 }); break;
     case 'copy-invite': copy(inviteText(), 'Invite link'); break;
     case 'copy-room': copy(state.room, 'Group id'); break;
-    case 'mismatch': mismatched.add(b.dataset.key); verified.delete(b.dataset.key); render(); break;
+    case 'mismatch': mismatched.add(b.dataset.key); verifiedGroup = null; render(); break;
     case 'remind': copy(b.dataset.text, 'Reminder'); break;
     case 'claim-fund': act('Tell the group', () => api('POST', '/api/fund/claim', { cid: b.dataset.cid }), { done: 'The others now see that you are paying.' }); break;
     case 'skip-check':
-      if (confirm('Continue without checking fingerprints? If one is wrong, someone else may be holding a share of the group key. You will still be asked to confirm every fingerprint before you accept the key ceremony.')) { view = 'keys'; render(); }
+      if (confirm('Continue without checking fingerprints? If one is wrong, someone else may be holding a share of the group key. You will still be asked to confirm the group fingerprint before you accept the key ceremony.')) { view = 'keys'; render(); }
       break;
     case 'copy': copy(b.dataset.text, 'Copied text'); break;
     case 'sync': act('Check for updates', () => api('POST', '/api/sync'), { done: 'Up to date' }); break;

@@ -33,6 +33,7 @@ function myCeremony(state, cid, keys) {
 
 export function nextCeremonyStep(seed, keys, room, state, cid) {
   const { c, me } = myCeremony(state, cid, keys);
+  assert(c.config.participants[me - 1].transportPub === keys.transportPub, 'your transport key does not match the ceremony');
   const n = c.config.participants.length;
   const has = (o) => Object.hasOwn(o, me);
   const all = (o) => Object.keys(o).length === n;

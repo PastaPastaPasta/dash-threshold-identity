@@ -25,7 +25,11 @@ scalar(label, parts…) = first nonzero  OS2IP(kdf(label, parts…, counter, 64)
 
 The Core keys use their own account (17492'), not the standard wallet paths. That way, a seed that is also used in a wallet never shares an asset-lock key with that wallet's own identity funding.
 
-A member's fingerprint is `SHA-256("dti-fingerprint|authPub|transportPub")`, taking the first 16 bytes in 8 groups. Members compare fingerprints over a channel they trust before accepting a ceremony; this pins every member's keys.
+A member's fingerprint is `SHA-256("dti-fingerprint|authPub|transportPub")`, taking the first 16 bytes in 8 groups.
+
+The group fingerprint takes the first 10 bytes of SHA-256 over canonical JSON `["dti-group-fingerprint/v1", room, roster]`, displayed as five groups of four uppercase hex digits. The roster consists of `[fingerprint, name]` pairs sorted by fingerprint, using the formatted personal fingerprints above. Everyone sees the same code regardless of join order. Members uses the current room roster. Group keys uses the participants and keys in the proposed ceremony, which may be a subset.
+
+Before accepting, check that the list contains exactly the people you expect. Compare the entire group code with everyone on a trusted call or in person. If it differs, stop and compare the individual rows. Check the signing threshold and key layout separately.
 
 Because the DKG polynomial depends on the ceremony id, and the ceremony id hashes the whole roster with its indices, a member never reuses a polynomial across different rosters. Re-running the same ceremony gives the same bytes, which is harmless. So a share never has to be stored: it is recomputed from the seed and the ceremony's public messages.
 
@@ -110,6 +114,12 @@ A proposal carries the **intent** (a small JSON description), the unsigned trans
 5. Only then publishes its share.
 
 Requirements are per ceremony and slot, so one proposal can need shares from several ceremonies. For example, a rotation needs the old MASTER plus proofs of possession for each new key. Anyone can combine and broadcast; for identity creation that is the funder, who also signs the asset-lock proof. Executors confirm the outcome with proved reads, not only the broadcast reply.
+
+## Asset lock proofs
+
+For a new registration or top-up the funder subscribes to Core transaction proofs through DAPI before broadcasting the asset lock. A matching InstantSend lock lets the funder proceed before mining. An instant proof includes the raw transaction, serialized ISLock and credit output index. Each signer rebuilds the transition and checks the transaction id, credit output and locked inputs. Platform verifies the quorum signature. All signers need a client that supports instant proofs.
+
+If the ISLock is unavailable, the funder waits for Platform's chain-locked height to cover the transaction. If Platform rejects an expired or invalid lock signature, a ChainLock proof can use the same outpoint. Changing the proof changes the signed bytes, so registration requires fresh signatures on a replacement proposal. A top-up needs only the funder's signature and retries once.
 
 ## Trust and failure model
 

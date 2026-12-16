@@ -31,7 +31,7 @@ Each member uses **their own** seed phrase, ideally a fresh one used for nothing
 dti room create --label "Example foundation" --name alice --relay https://relay.example.org
 dti room join ROOM --name bob --relay https://relay.example.org        # every other member
 
-dti status    # everyone reads their fingerprint to the others over a call; check them all
+dti status    # check the names and compare the group fingerprint with everyone on a trusted call
 
 # The organizer proposes the ceremony: who, how many signatures, which keys.
 dti ceremony propose --network testnet --threshold 3 --label "Example foundation keys"
@@ -82,7 +82,7 @@ It covers rooms and bundles, fingerprints, ceremonies (including a new one for a
 
 `web/` builds the same UI into a page that runs entirely in the browser, with the relay on the same origin, deployed at https://multisig.dashhq.org. It works on Testnet, devnets and a Local dashmate network; Mainnet writes are on (signed off 2026-11-23), behind a typed confirmation before every spend or signature. The seed phrase stays in the tab's memory. See [docs/HOSTED.md](docs/HOSTED.md) for how it reuses `src/`, the network checks and the risks of serving it from a public domain.
 
-The build is reproducible. Every served file except `index.html` is listed with its SHA-256 in `build-manifest.txt`; `index.html` carries that manifest's hash (the bundle hash, shown on the page), so the hash of `index.html` covers the whole site. Page hash of this commit: `72105688cf883d6e09d578c5e4c8dbbeb5c1511f7676c6a4ae159cbc3af30ee5`. To check that the live site serves exactly this source, see [docs/VERIFY.md](docs/VERIFY.md). What a mainnet build would need is in [docs/MAINNET-SIGNOFF.md](docs/MAINNET-SIGNOFF.md).
+The build is reproducible. Every served file except `index.html` is listed with its SHA-256 in `build-manifest.txt`; `index.html` carries that manifest's hash (the bundle hash, shown on the page), so the hash of `index.html` covers the whole site. Page hash of this commit: `9faeeba363e573b3def873513ea588712648ece899b51b30b07afb018d5a96d9`. To check that the live site serves exactly this source, see [docs/VERIFY.md](docs/VERIFY.md). What a mainnet build would need is in [docs/MAINNET-SIGNOFF.md](docs/MAINNET-SIGNOFF.md).
 
 ## The relay
 
