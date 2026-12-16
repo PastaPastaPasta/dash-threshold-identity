@@ -371,13 +371,38 @@ test('a mismatched InstantSend proof falls back to the ChainLock for the same tr
   assert.deepEqual(chain.sent.map((tx) => tx.id), [proof.txid]);
 });
 
-test('an expired InstantSend proof needs new signatures for the same identity, never a new spend', async (t) => {
+async function rejectedInstantRegistration(t, onReject) {
   const chain = fakeChain({ instant: true, utxos: [fundingCoin(500000)] });
   const sdk = fakeSdk();
-  sdk.stateTransitions = { broadcastAndWait: async () => { throw new Error('10513 Instant lock proof signature is invalid'); } };
+  sdk.stateTransitions = { broadcastAndWait: async () => {
+    onReject?.();
+    throw new Error('10513 Instant lock proof signature is invalid');
+  } };
   const { s } = session(t, chain, sdk);
   const first = await s.proposeIdentityCreate({ cid, duffs: 250000 });
   for (const p of ps.slice(0, 2)) await s.post([approve(p.seed, p.keys, ROOM, s.state(), first.id)]);
+  return { s, first, chain };
+}
+
+test('a ChainLock timeout preserves the original InstantSend rejection in the proposal history', async (t) => {
+  const { s, first, chain } = await rejectedInstantRegistration(t, () => {
+    const now = Date.now();
+    t.mock.method(Date, 'now', () => now + 21 * 60 * 1000).mock.mockImplementationOnce(() => now);
+  });
+  const result = await s.execute(first.id);
+  assert.equal(result.ok, false);
+  assert.match(result.error, /10513 Instant lock proof signature is invalid/);
+  assert.match(result.error, /was not confirmed within 20 minutes/);
+  const { p } = s.findProposal(first.id);
+  assert.equal(p.broadcasts.length, 1);
+  assert.equal(p.lastBroadcastError, result.error);
+  assert.equal(p.broadcasts[0].result.stHash, result.stHash);
+  assert.equal(identityCreates(s).length, 1);
+  assert.equal(chain.sent.length, 1);
+});
+
+test('an expired InstantSend proof needs new signatures for the same identity, never a new spend', async (t) => {
+  const { s, first, chain } = await rejectedInstantRegistration(t);
   chain.mine();
   const result = await s.execute(first.id);
   assert.equal(result.ok, false);

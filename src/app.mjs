@@ -618,13 +618,17 @@ export class Session {
       if (!result.confirmed) Object.assign(result, { ok: false, error: 'broadcast returned, but a proved read does not show the change' });
     }
     if (!result.ok && intent.type === 'identity-create' && intent.assetLockProof.instantLock && STALE_INSTANT.test(result.error)) {
-      const { txid, vout, keyIndex, funder } = intent.assetLockProof;
-      const { coreChainLockedHeight } = await core.waitForAssetLock(p.body.network, () => sdk, txid);
-      await this.sync();
-      const replacement = this.openRegistration(intent.assetLockProof, intent.keys, true)
-        ?? await this.propose(p.body.network, { ...intent, assetLockProof: { txid, vout, keyIndex, funder, coreChainLockedHeight } }, p.body.note);
-      result.replacement = replacement.id;
-      result.error = 'The InstantSend proof expired or was invalid. Sign the replacement proposal for the same funds using a ChainLock.';
+      try {
+        const { txid, vout, keyIndex, funder } = intent.assetLockProof;
+        const { coreChainLockedHeight } = await core.waitForAssetLock(p.body.network, () => sdk, txid);
+        await this.sync();
+        const replacement = this.openRegistration(intent.assetLockProof, intent.keys, true)
+          ?? await this.propose(p.body.network, { ...intent, assetLockProof: { txid, vout, keyIndex, funder, coreChainLockedHeight } }, p.body.note);
+        result.replacement = replacement.id;
+        result.error = 'The InstantSend proof expired or was invalid. Sign the replacement proposal for the same funds using a ChainLock.';
+      } catch (e) {
+        result.error += ` (ChainLock recovery failed: ${errorText(e)})`;
+      }
     } else if (!result.ok && intent.type === 'identity-create') result.error = `${result.error} (asset lock ${intent.assetLockProof.txid}:${intent.assetLockProof.vout}; if Platform keeps refusing it, propose again with a new lock)`;
     result.signers = Object.fromEntries(Object.entries(signatures).map(([k, v]) => [k, v.signers]));
     await this.post([participant.recordBroadcast(this.keys, this.data.room, p.id, result)]);
