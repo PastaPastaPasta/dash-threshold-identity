@@ -184,7 +184,7 @@ function seats(people, { threshold, filled = () => false, label = () => '', done
 }
 
 function quorumRule(n, t, { done = false, refused: no = false } = {}) {
-  if (no) return `<p class="quorum__rule"><span class="quorum__count">${n} signed</span>, ${t} needed. ${no === 'unconfirmed' ? 'It was sent, but Platform has not confirmed it yet' : 'Platform refused it'}; see below.</p>`;
+  if (no) return `<p class="quorum__rule"><span class="quorum__count">${n} signed</span>, ${t} needed. ${no === 'unconfirmed' ? 'Its outcome on Platform is unknown' : 'Platform refused it'}; see below.</p>`;
   if (done) return `<p class="quorum__rule"><span class="quorum__count">${n} signed</span>. Done on Platform.</p>`;
   return `<p class="quorum__rule"><span class="quorum__count">${n} signed</span>, ${t} needed.${n >= t ? ' Enough to go ahead.' : ` ${t - n} more to go.`}${n === 0 ? ' Proposing doesn\'t count as signing.' : ''}</p>`;
 }
@@ -572,7 +572,7 @@ function proposalCard(p, { focus = false } = {}) {
     ${p.rejections.map((r) => `<p class="dh-notice dh-notice--warn">${esc(r.by)} rejected it: ${esc(r.reason || 'no reason given')}</p>`).join('')}
     ${p.rejectedByMe && !blocked(p) && p.status === 'collecting' ? '<p class="note">You rejected this proposal.</p>' : ''}
     ${blocked(p) ? '<p class="note">Too many members rejected it for it to get enough signatures. It can no longer be sent; propose it again if the group changes its mind.</p>' : ''}
-    ${replaced(p) ? '<p class="note">Another proposal with the same nonce went through first, so this one can no longer be sent. Propose it again if it is still needed.</p>' : p.status === 'executed' ? '' : p.broadcasts.filter((b) => !b.ok).slice(-1).map((b) => `<div class="dh-notice dh-notice--${b.unknown ? 'warn' : 'error'}"><p>${b.unknown ? `${esc(b.by)} sent it, but Platform has not confirmed it yet. It may still go through, so do not propose it again. Send it again in a minute: the same signed transaction cannot apply twice, and if it already went through you will see it is done.` : b.error?.startsWith('Not sent: ') ? `${esc(b.by)} did not send it. ${esc(b.error.slice(10))}.` : `${esc(b.by)} tried to send it, and Platform refused: ${esc(plainError(b.error))}`}</p><details id="d-err-${esc(p.id.slice(0, 16))}"><summary>What Platform said</summary><pre>${esc(b.error)}</pre></details></div>`).join('')}
+    ${replaced(p) ? '<p class="note">Another proposal with the same nonce went through first, so this one can no longer be sent. Propose it again if it is still needed.</p>' : p.status === 'executed' ? '' : p.broadcasts.filter((b) => !b.ok).slice(-1).map((b) => `<div class="dh-notice dh-notice--${b.unknown ? 'warn' : 'error'}"><p>${b.unknown ? `<strong>Outcome unknown.</strong> ${esc(b.by)} tried to send it: ${esc(String(b.error).replace(/^Outcome unknown: /, '').split(' Last error from Platform: ')[0])}` : `${esc(b.by)} tried to send it, and Platform refused: ${esc(plainError(b.error))}`}</p><details id="d-err-${esc(p.id.slice(0, 16))}"><summary>What Platform said</summary><pre>${esc(b.error)}</pre></details></div>`).join('')}
     <div class="dh-actions">
       ${sign ? `<button class="dh-btn dh-btn--primary" data-action="review" data-id="${esc(p.id)}" data-sign="1">Review and sign</button>` : ''}
       ${execute ? `<button class="dh-btn${failed ? '' : ' dh-btn--primary'}" data-action="execute" data-id="${esc(p.id)}">${failed ? 'Try sending again' : p.type === 'identity-create' ? 'Create the identity' : 'Broadcast to Platform'}</button>` : ''}
@@ -641,7 +641,7 @@ function plainError(text) {
   if (text?.includes('(ChainLock recovery failed:')) return 'The InstantSend proof was rejected. ChainLock recovery also failed. The funder can retry this proposal with the same funds.';
   const m = String(text).match(/balance (\d+) required (\d+)/);
   if (m) return `The identity has ${dashOfCredits(m[1])} ${platform.unit ?? unit(identity()?.network ?? ceremony()?.network)}; this needs ${dashOfCredits(m[2])}.`;
-  if (/nonce/i.test(text)) return 'Platform refused it because another transaction already used its nonce. Propose it again.';
+  if (/nonce/i.test(text)) return 'Platform refused it because its nonce is already used. If this proposal, or another one with the same nonce, was sent before, check what that did before proposing it again.';
   return String(text).split(/\n|\| /).filter(Boolean).at(-1)?.slice(0, 200) ?? String(text);
 }
 
@@ -658,7 +658,7 @@ function doneRow(p) {
 
 function statusBadge(p) {
   const map = {
-    executed: ['good', 'done'], ready: unconfirmed(p) ? ['warn', 'sent, not confirmed yet'] : refused(p) ? ['bad', 'refused by Platform'] : ['info', 'ready to broadcast'], collecting: [canSign(p) ? 'warn' : 'info', canSign(p) ? 'needs your signature' : p.approvedByMe ? 'you signed' : 'collecting signatures'],
+    executed: ['good', 'done'], ready: unconfirmed(p) ? ['warn', 'outcome unknown'] : refused(p) ? ['bad', 'refused by Platform'] : ['info', 'ready to broadcast'], collecting: [canSign(p) ? 'warn' : 'info', canSign(p) ? 'needs your signature' : p.approvedByMe ? 'you signed' : 'collecting signatures'],
     invalid: ['bad', 'invalid'], failed: ['bad', 'failed'],
   };
   const [tone, text] = replaced(p) ? ['outline', 'replaced'] : blocked(p) ? ['bad', 'rejected'] : map[p.status] ?? ['info', p.status];
@@ -672,7 +672,7 @@ function proposalsView() {
   const groups = [
     ['Needs your signature', list.filter(canSign)],
     ['Ready to broadcast', list.filter((p) => p.status === 'ready' && !refused(p) && !replaced(p))],
-    ['Sent, not confirmed yet', list.filter((p) => p.status === 'ready' && unconfirmed(p) && !replaced(p))],
+    ['Outcome unknown', list.filter((p) => p.status === 'ready' && unconfirmed(p) && !replaced(p))],
     ['Refused by Platform', list.filter((p) => p.status === 'ready' && refused(p) && !unconfirmed(p) && !replaced(p))],
     ['Waiting for others', list.filter((p) => p.status === 'collecting' && !canSign(p) && !blocked(p) && !replaced(p))],
     ['History', list.filter((p) => p.status === 'executed' || replaced(p))],

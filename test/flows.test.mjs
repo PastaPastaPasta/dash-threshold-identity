@@ -163,7 +163,7 @@ test('a top-up does not wait on a result that never comes: the balance decides',
   assert.ok(Date.now() - started < 5000);
   assert.deepEqual(risen.used, [`topup:${ID}`]);
   const silent = topUpSession({ broadcast: async () => {}, wait: never, balances: [10n] });
-  await assert.rejects(silent.s.topUp({ identityId: ID, duffs: 20000000 }), /may not have taken the top-up of asset lock 4fef4dde.*timed out waiting for Platform to confirm the top-up.*if it did not rise, to retry/);
+  await assert.rejects(silent.s.topUp({ identityId: ID, duffs: 20000000 }), /may not have taken the top-up of asset lock 4fef4dde.*Platform did not confirm the top-up.*if it did not rise, to retry/);
   assert.deepEqual(silent.used, []);
 });
 

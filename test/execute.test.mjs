@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { MNEMONICS, people, runCeremony } from './helpers.mjs';
-import { approve, propose } from '../src/participant.mjs';
+import { approve, propose, recordBroadcast } from '../src/participant.mjs';
 import { Session } from '../src/app.mjs';
 import { openRoom, addMessages } from '../src/store.mjs';
 import { makeProposalBody } from '../src/proposals.mjs';
@@ -22,6 +22,7 @@ const create = { type: 'contract-create', ownerId: OWNER, identityNonce: '3', pr
 const transfer = { type: 'credit-transfer', identityId: OWNER, recipientId: OTHER, amount: '1000', nonce: '5', userFeeIncrease: 0, signer: { keyId: keys.transfer.keyId, cid, slot: 'transfer' } };
 const deadline = () => Object.assign(new Error('Failed to wait for state transition result: Dapi client error: transport error: grpc error: code: \'Deadline expired before operation could complete\', message: "request timed out after 29.950s: request timed out"'), { name: 'DapiClientError', code: -1 });
 const refusal = () => Object.assign(new Error('Failed to broadcast: Identity 7nVX has invalid nonce 3: nonce already present in the identity'), { name: 'StateTransitionBroadcastError', code: 10701 });
+const snapshot = () => Object.assign(new Error('the proof authenticates the affected state, not the execution of this transition'), { name: 'ExecutionNotProved', code: -1 });
 const never = () => new Promise(() => {});
 
 // A room holding one proposal signed by two of three members, and a Platform that the test scripts.
@@ -70,9 +71,9 @@ test('when the wait times out and no proved read shows the change, the outcome i
   const r = await s.execute(id);
   assert.equal(r.ok, false);
   assert.equal(r.unknown, true);
-  assert.match(r.error, /^Outcome unknown: the transaction was sent, but Platform has not confirmed it/);
+  assert.match(r.error, /^Outcome unknown: the transaction was sent, but a proved read does not show the change yet/);
   assert.match(r.error, /do not propose it again\. Broadcast this same proposal again in a minute: the signed transaction cannot apply twice/);
-  assert.match(r.error, /Deadline expired/);
+  assert.match(r.error, /Last error from Platform: .*Deadline expired/);
   assert.equal(sent.length, 1);
   const { p } = s.findProposal(id);
   assert.equal(p.status, 'ready');
@@ -101,12 +102,31 @@ test('a refusal by Platform is a failure with Platform\'s own message, whether i
   }
 });
 
+test('a refusal in the result wins over a read that seems to show the change', async (t) => {
+  const { s, id } = await ready(t, create, { chain: {}, broadcast: async (c) => { c.contract = true; }, wait: async () => { throw refusal(); } });
+  const r = await s.execute(id);
+  assert.equal(r.ok, false);
+  assert.match(r.error, /nonce already present/);
+});
+
 test('a consensus refusal is never mistaken for a timeout because of its wording', async (t) => {
   const worded = Object.assign(new Error('Failed to broadcast: state transition timed out of its validity window'), { code: 10999 });
   const { s, id } = await ready(t, create, { chain: {}, broadcast: async () => { throw worded; } });
   const r = await s.execute(id);
   assert.equal(r.ok, false);
   assert.equal(r.unknown, undefined);
+});
+
+test('once a node took the transaction, an error that is not a consensus refusal leaves the outcome unknown', async (t) => {
+  const proof = () => Object.assign(new Error('Failed to wait for state transition result: proof verification error: invalid quorum signature'), { name: 'Proof', code: -1 });
+  const { s, id } = await ready(t, create, { chain: {}, wait: async () => { throw proof(); } });
+  const r = await s.execute(id);
+  assert.equal(r.unknown, true);
+  assert.match(r.error, /Last error from Platform: .*invalid quorum signature/);
+  const answered = await ready(t, create, { chain: {} });
+  const quiet = await answered.s.execute(answered.id);
+  assert.equal(quiet.unknown, true);
+  assert.match(quiet.error, /^Outcome unknown: the transaction was sent, and Platform answered that it ran, but a proved read does not show the change yet/);
 });
 
 test('a broadcast answered "already in chain" is settled by the proved read', async (t) => {
@@ -117,22 +137,34 @@ test('a broadcast answered "already in chain" is settled by the proved read', as
   assert.equal((await missing.s.execute(missing.id)).unknown, true);
 });
 
-test('a transfer counts as sent only when its nonce is used and the balance fell by the amount', async (t) => {
-  const sentOk = await ready(t, transfer, { chain: { nonce: 4n, balance: 50000n }, broadcast: async (c) => { c.nonce = 5n; c.balance = 48000n; }, wait: async () => { throw deadline(); } });
-  assert.equal((await sentOk.s.execute(sentOk.id)).ok, true);
-  const ranAndFailed = await ready(t, transfer, { chain: { nonce: 4n, balance: 50000n }, broadcast: async (c) => { c.nonce = 5n; c.balance = 49900n; }, wait: async () => { throw deadline(); } });
-  const r = await ranAndFailed.s.execute(ranAndFailed.id);
-  assert.equal(r.ok, false);
-  assert.equal(r.unknown, undefined);
-  assert.match(r.error, /used this transaction's nonce, but the identity's balance did not fall by the amount/);
+test('a transfer is confirmed by its nonce and the amount leaving the identity, with the snapshot answer Platform gives', async (t) => {
+  for (const wait of [async () => { throw snapshot(); }, async () => { throw deadline(); }, never]) {
+    const { s, id } = await ready(t, transfer, { chain: { nonce: 4n, balance: 50000n }, broadcast: async (c) => { c.nonce = 5n; c.balance = 48000n; }, wait });
+    const r = await s.execute(id);
+    assert.equal(r.ok, true);
+    assert.equal(r.confirmed, true);
+  }
 });
 
-test('a transfer whose nonce is already used is not sent again, and is called done only on evidence', async (t) => {
+test('the balance can confirm a transfer but never turn it into a refusal', async (t) => {
+  for (const wait of [async () => { throw snapshot(); }, async () => { throw deadline(); }]) {
+    const { s, id } = await ready(t, transfer, { chain: { nonce: 4n, balance: 50000n }, broadcast: async (c) => { c.nonce = 5n; c.balance = 54000n; }, wait });
+    const r = await s.execute(id);
+    assert.equal(r.ok, false);
+    assert.equal(r.unknown, true);
+    assert.equal(r.balanceBefore, '50000');
+    assert.match(r.error, /^Outcome unknown: Platform used this transaction's nonce, but the identity's balance did not fall by the amount \(50000 credits before, 54000 now\)\. It was either refused when it ran, or it went through while other credits arrived\. Check the recipient before proposing it again\./);
+    assert.doesNotMatch(r.error, /propose it again\.? ?$|then propose/);
+    assert.equal(s.findProposal(id).p.status, 'ready');
+  }
+});
+
+test('a transfer whose nonce is already used is not sent again, and is called done only on this member\'s own evidence', async (t) => {
   const spent = await ready(t, transfer, { chain: { nonce: 5n, balance: 48000n } });
   const blind = await spent.s.execute(spent.id);
   assert.equal(blind.ok, false);
-  assert.equal(blind.unknown, undefined);
-  assert.match(blind.error, /^Not sent: this transaction's nonce is already used on Platform.*now holds 48000 credits; check that and the recipient before proposing it again/);
+  assert.equal(blind.unknown, true);
+  assert.match(blind.error, /^Outcome unknown: nothing was sent now, because this transaction's nonce is already used on Platform.*now holds 48000 credits; check that and the recipient before proposing it again/);
   assert.equal(spent.sent.length, 0);
 
   const chain = { nonce: 4n, balance: 50000n };
@@ -149,27 +181,36 @@ test('a transfer whose nonce is already used is not sent again, and is called do
   const third = await slow.s.execute(slow.id);
   assert.equal(third.ok, true);
   assert.equal(slow.sent.length, 1);
-
-  const other = { nonce: 4n, balance: 50000n };
-  const taken = await ready(t, transfer, { chain: other, wait: async () => { throw deadline(); } });
-  assert.equal((await taken.s.execute(taken.id)).unknown, true);
-  Object.assign(other, { nonce: 5n, balance: 49990n });
-  const r = await taken.s.execute(taken.id);
-  assert.equal(r.ok, false);
-  assert.match(r.error, /^Not sent: this transaction's nonce is already used/);
-  assert.equal(taken.sent.length, 1);
 });
 
-test('a proposal is not called done because another one with the same nonce went through', async (t) => {
-  const { s, id, sent } = await ready(t, create, { chain: {}, broadcast: async () => { throw refusal(); } });
+test('another member\'s record of the balance decides nothing', async (t) => {
+  const forged = (s, id, balanceBefore) => addMessages(s.data, [recordBroadcast(ps[1].keys, ROOM, id, { ok: false, unknown: true, balanceBefore, error: 'Outcome unknown: forged' })]);
+  const high = await ready(t, transfer, { chain: { nonce: 5n, balance: 49990n } });
+  forged(high.s, high.id, '9000000');
+  const refusedInItsBlock = await high.s.execute(high.id);
+  assert.equal(refusedInItsBlock.ok, false);
+  assert.equal(refusedInItsBlock.unknown, true);
+  assert.equal(high.sent.length, 0);
+
+  const low = await ready(t, transfer, { chain: { nonce: 4n, balance: 50000n }, broadcast: async (c) => { c.nonce = 5n; c.balance = 48000n; }, wait: async () => { throw snapshot(); } });
+  forged(low.s, low.id, '0');
+  assert.equal((await low.s.execute(low.id)).ok, true);
+});
+
+test('with another proposal on the same nonce in the room, nothing is called done without asking Platform', async (t) => {
+  const chain = {};
+  const { s, id, sent } = await ready(t, create, { chain, broadcast: async (c) => { if (c.contract) throw refusal(); c.contract = true; }, wait: async () => { throw deadline(); } });
   const rival = propose(ps[1].keys, ROOM, await makeProposalBody(NET, { ...create, contract: { documentSchemas: { memo: contract.documentSchemas.note } } }));
+  const rivalId = envelopeId(rival);
   addMessages(s.data, [rival]);
-  for (const p of ps.slice(0, 2)) addMessages(s.data, [approve(p.seed, p.keys, ROOM, s.state(), envelopeId(rival))]);
-  const chainNow = { contract: true };
-  s.sdks[NET] = Promise.resolve({ contracts: { fetch: async () => (chainNow.contract ? { ownerId: { toBase58: () => OWNER } } : undefined) }, identities: {}, stateTransitions: { broadcastStateTransition: async (st) => { sent.push(st); throw refusal(); }, waitForResponse: async () => {} } });
-  assert.equal((await s.execute(envelopeId(rival))).ok, true);
+  for (const p of ps.slice(0, 2)) addMessages(s.data, [approve(p.seed, p.keys, ROOM, s.state(), rivalId)]);
+  addMessages(s.data, [recordBroadcast(ps[1].keys, ROOM, rivalId, { ok: false, unknown: true, error: 'Outcome unknown: the rival was sent' })]);
+  chain.contract = true;
+  assert.equal(s.findProposal(rivalId).p.status, 'ready');
   const r = await s.execute(id);
   assert.equal(r.ok, false);
+  assert.equal(r.unknown, undefined);
   assert.match(r.error, /nonce already present/);
   assert.equal(sent.length, 1);
+  assert.equal(s.findProposal(id).p.status, 'ready');
 });

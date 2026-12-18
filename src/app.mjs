@@ -19,7 +19,7 @@ const CONSUMED = /already completely used/i;
 const DEAD_LOCK = /only has \d+ credits left|is trying to be replayed/i;
 const UNSURE = /deadline|timed? ?out|transport|unavailable|unconfirmed|no available addresses|already in (mempool|chain)|connection|network error|failed to fetch/i;
 const SPENDS = ['credit-transfer', 'credit-withdrawal'];
-const consensus = (e) => Number(e?.code) > 0;
+const consensus = (e) => Number(e?.code) > 0 || e?.name === 'StateTransitionBroadcastError';
 const unsure = (e) => !consensus(e) && UNSURE.test(errorText(e));
 export const SETTLE_MS = 120000;
 export const TOPUP_FEE_ALLOWANCE = 50000n * 1000n;
@@ -70,6 +70,7 @@ async function observed(sdk, intent, derived) {
 
 // Sends a signed transition, then takes whichever comes first: Platform's own answer to the wait, or a proved
 // read (landed) that shows the change. The wait endpoint can time out for minutes after the block is in.
+// Once a node has taken the transition, only a consensus error is a refusal; anything else leaves the outcome open.
 async function settle(sdk, st, landed, { pollMs = 3000, patienceMs = SETTLE_MS, readsAfterAnswer = 10 } = {}) {
   let answer = null;
   let sendError = null;
@@ -79,16 +80,20 @@ async function settle(sdk, st, landed, { pollMs = 3000, patienceMs = SETTLE_MS, 
     if (!unsure(e)) return { refused: e };
     sendError = e;
   }
-  Promise.resolve().then(() => sdk.stateTransitions.waitForResponse(st)).then(() => { answer = { ok: true }; }, (e) => { answer = { error: e }; });
+  const answered = Promise.resolve().then(() => sdk.stateTransitions.waitForResponse(st)).then(() => { answer = { ok: true }; }, (e) => { answer = { error: e }; });
   const until = Date.now() + patienceMs;
   let reads = 0;
   for (;;) {
+    if (await landed().catch(() => false)) {
+      if (!answer) await Promise.race([answered, sleep(pollMs)]);
+      return answer?.error && consensus(answer.error) ? { refused: answer.error } : { landed: true };
+    }
     const heard = answer;
-    const settled = heard && (heard.ok || SNAPSHOT.test(errorText(heard.error)));
-    if (await landed().catch(() => false)) return { landed: true };
-    if (heard?.error && !settled && !unsure(heard.error)) return { refused: heard.error };
-    if (settled && ++reads >= readsAfterAnswer) return { unseen: true };
-    if (Date.now() >= until) return { unknown: (heard?.error && !settled ? heard.error : sendError) ?? null };
+    if (heard?.error && consensus(heard.error)) return { refused: heard.error };
+    const accepted = Boolean(heard) && (heard.ok || SNAPSHOT.test(errorText(heard.error)));
+    const lastError = (heard?.error && !accepted ? heard.error : sendError) ?? null;
+    if (heard && !(heard.error && unsure(heard.error)) && ++reads >= readsAfterAnswer) return accepted ? { unseen: true, proved: heard.ok === true } : { unknown: lastError };
+    if (Date.now() >= until) return { unknown: lastError };
     await sleep(pollMs);
   }
 }
@@ -648,26 +653,25 @@ export class Session {
     const sdk = await this.sdk(p.body.network);
     const stHash = built.st.hash(false);
     const spends = SPENDS.includes(intent.type);
-    const rival = Object.values(s.proposals).some((q) => q.id !== p.id && q.status === 'executed' && sameNonce(q.body.intent, intent));
+    const rival = Object.values(s.proposals).some((q) => q.id !== p.id && q.status !== 'invalid' && sameNonce(q.body.intent, intent));
     const balance = async () => BigInt((await sdk.identities.balance(intent.identityId)) ?? 0n);
-    const earlier = p.broadcasts.map((b) => b.result.balanceBefore).find((b) => typeof b === 'string' && /^[0-9]+$/.test(b));
+    const earlier = p.broadcasts.filter((b) => b.from === this.keys.authPub).map((b) => b.result.balanceBefore).find((b) => typeof b === 'string' && /^[0-9]{1,20}$/.test(b));
     const before = spends ? BigInt(earlier ?? (await retry(balance))) : null;
     const seen = () => observed(sdk, intent, built.derived);
     const landed = async () => (await seen()) && (!spends || before - (await balance()) >= BigInt(intent.amount));
-    const already = !rival && (await retry(seen).catch(() => false));
+    const used = !rival && (await retry(seen).catch(() => false));
+    const open = (message, last) => ({ ok: false, stHash, unknown: true, ...(spends ? { balanceBefore: String(before) } : {}), error: `Outcome unknown: ${message}${last ? ` Last error from Platform: ${errorText(last)}` : ''}` });
     let result;
-    if (already && (!spends || p.executedBy?.result.confirmed === true || (earlier !== undefined && (await retry(landed))))) {
+    if (used && (!spends || p.executedBy?.result.confirmed === true || (earlier !== undefined && (await retry(landed).catch(() => false))))) {
       result = { ok: true, stHash, confirmed: true, note: intent.type === 'identity-create' ? 'the identity already exists; not broadcast again' : !spends ? 'already on Platform: a proved read shows this change; not broadcast again' : p.executedBy?.result.confirmed === true ? 'already on Platform: this proposal was confirmed when it was sent, and its nonce is used; not broadcast again' : 'already on Platform: its nonce is used and the amount has left the identity since it was first sent; not broadcast again' };
-    } else if (already) {
-      result = { ok: false, stHash, error: `Not sent: this transaction's nonce is already used on Platform, so it can no longer apply. Either an earlier attempt to send it went through, or another transaction used the nonce. The identity now holds ${await retry(balance)} credits; check that and the recipient before proposing it again` };
+    } else if (used) {
+      result = open(`nothing was sent now, because this transaction's nonce is already used on Platform and it can no longer apply. Either an earlier attempt to send it went through, or another transaction used the nonce. The identity now holds ${await retry(balance)} credits; check that and the recipient before proposing it again.`);
     } else {
       const out = await settle(sdk, built.st, landed, { pollMs: this.pollMs, patienceMs: this.settleMs });
-      const text = out.refused || out.unknown ? errorText(out.refused ?? out.unknown) : '';
       if (out.landed) result = { ok: true, stHash, confirmed: true };
-      else if (out.refused) result = { ok: false, stHash, error: text };
-      else if (out.unseen) result = { ok: false, stHash, error: 'broadcast returned, but a proved read does not show the change' };
-      else if (spends && (await seen().catch(() => false))) result = { ok: false, stHash, error: `Platform used this transaction's nonce, but the identity's balance did not fall by the amount, so it was most likely refused when it ran and nothing was sent; check the balance, then propose it again${text ? ` (${text})` : ''}` };
-      else result = { ok: false, stHash, unknown: true, ...(spends ? { balanceBefore: String(before) } : {}), error: `Outcome unknown: the transaction was sent, but Platform has not confirmed it and a proved read does not show the change after ${Math.round((this.settleMs ?? SETTLE_MS) / 1000)} seconds. It may still go through, so do not propose it again. Broadcast this same proposal again in a minute: the signed transaction cannot apply twice, and if it already went through that is reported as already on Platform${text ? ` (${text})` : ''}` };
+      else if (out.refused) result = { ok: false, stHash, error: errorText(out.refused) };
+      else if (spends && (await seen().catch(() => false))) result = open(`Platform used this transaction's nonce, but the identity's balance did not fall by the amount (${before} credits before, ${await balance().catch(() => 'unknown')} now). It was either refused when it ran, or it went through while other credits arrived. Check the recipient before proposing it again.`, out.unknown);
+      else result = open(`the transaction was sent${out.unseen ? `, and Platform answered${out.proved ? ' that it ran' : ''}` : ''}, but a proved read does not show the change yet. It may still go through, so do not propose it again. Broadcast this same proposal again in a minute: the signed transaction cannot apply twice, and if it already went through that is reported as already on Platform.`, out.unknown);
     }
     if (result.ok && intent.type === 'identity-create') {
       this.assetLockJournal(p.body.network).update((all) => {
@@ -675,7 +679,7 @@ export class Session {
         if (rec?.txid === intent.assetLockProof.txid) rec.usedBy = p.id;
       });
     }
-    if (!result.ok && intent.type === 'identity-create' && intent.assetLockProof.instantLock && STALE_INSTANT.test(result.error)) {
+    if (!result.ok && !result.unknown && intent.type === 'identity-create' && intent.assetLockProof.instantLock && STALE_INSTANT.test(result.error)) {
       try {
         const { txid, vout, keyIndex, funder } = intent.assetLockProof;
         const { coreChainLockedHeight } = await core.waitForAssetLock(p.body.network, () => sdk, txid);
@@ -687,7 +691,7 @@ export class Session {
       } catch (e) {
         result.error += ` (ChainLock recovery failed: ${errorText(e)})`;
       }
-    } else if (!result.ok && intent.type === 'identity-create') result.error = `${result.error} (asset lock ${intent.assetLockProof.txid}:${intent.assetLockProof.vout}; if Platform keeps refusing it, propose again with a new lock)`;
+    } else if (!result.ok && !result.unknown && intent.type === 'identity-create') result.error = `${result.error} (asset lock ${intent.assetLockProof.txid}:${intent.assetLockProof.vout}; if Platform keeps refusing it, propose again with a new lock)`;
     result.signers = Object.fromEntries(Object.entries(signatures).map(([k, v]) => [k, v.signers]));
     await this.post([participant.recordBroadcast(this.keys, this.data.room, p.id, result)]);
     return { id: p.id, ...result, derived: p.body.derived };
@@ -711,7 +715,7 @@ export class Session {
       const st = await core.topUpTransition({ network: id.network, seed: this.seed, index: lock.index, identityId: id.identityId, proof });
       const out = await settle(sdk, st, risen, { pollMs: this.pollMs, patienceMs: this.settleMs, readsAfterAnswer: 1 });
       if (out.refused) throw out.refused;
-      if (out.unknown !== undefined) throw new Error(`timed out waiting for Platform to confirm the top-up${out.unknown ? ` (${errorText(out.unknown)})` : ''}`);
+      if (out.unknown !== undefined) throw new Error(`Platform did not confirm the top-up${out.unknown ? ` (${errorText(out.unknown)})` : ''}`);
     };
     const expected = BigInt(lock.duffs) * 1000n - TOPUP_FEE_ALLOWANCE > 0n ? BigInt(lock.duffs) * 1000n - TOPUP_FEE_ALLOWANCE : 1n;
     const what = `asset lock ${lock.txid} (${lock.duffs} duffs, top-up key ${lock.index})`;
