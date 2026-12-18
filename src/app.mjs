@@ -643,11 +643,12 @@ export class Session {
     return rec ? { txid: rec.txid, index: rec.index, duffs: rec.duffs, sent: rec.state !== 'built' } : null;
   }
 
-  async topUp({ identityId, duffs, index, newLock = false, confirmMainnet = false }) {
+  async topUp({ identityId, duffs, index, newLock = false, confirmMainnet = false, reuseTxid }) {
     await this.sync();
     const id = this.identity(identityId);
     const sdk = await this.sdk(id.network);
     assert(await retry(() => sdk.identities.fetch(id.identityId)), `identity ${id.identityId} does not exist on ${id.network}`);
+    if (reuseTxid !== undefined) assert(!newLock && index === undefined && this.reusableTopUpLock(id.network, duffs)?.txid === reuseTxid, `asset lock ${reuseTxid} is no longer waiting to be added, so nothing was spent; add funds again to see what it would spend now`);
     const lock = await this.assetLock(id.network, { duffs, kind: 'topup', index, newLock, confirmMainnet });
     const send = async (proof) => {
       const st = await core.topUpTransition({ network: id.network, seed: this.seed, index: lock.index, identityId: id.identityId, proof });

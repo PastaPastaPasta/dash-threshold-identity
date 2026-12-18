@@ -126,6 +126,11 @@ test('a top-up that lands is marked used; one whose balance never rises names it
   const ok = topUpSession({ broadcast: async () => {}, balances: [10n, 10n, LANDED] });
   const out = await ok.s.topUp({ identityId: ID, duffs: 20000000 });
   assert.equal(out.balanceAfter, LANDED);
+  const moved = topUpSession({ broadcast: async () => {}, balances: [10n, LANDED] });
+  let locked = 0;
+  Object.assign(moved.s, { reusableTopUpLock: () => null, assetLock: async () => { locked++; } });
+  await assert.rejects(moved.s.topUp({ identityId: ID, duffs: 20000000, reuseTxid: 'ab'.repeat(32) }), /no longer waiting to be added, so nothing was spent/);
+  assert.equal(locked, 0);
   const tiny = topUpSession({ broadcast: async () => {}, balances: [10n] });
   tiny.s.assetLock = async () => ({ index: 2, duffs: 40000, txid: 'ab'.repeat(32), vout: 0, markUsed: (by) => tiny.used.push(by) });
   await assert.rejects(tiny.s.topUp({ identityId: ID, duffs: 40000 }), /balance has not risen yet/);

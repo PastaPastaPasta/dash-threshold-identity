@@ -384,7 +384,9 @@ function nextKeys() {
 
 function oldKeys(c, id) {
   const ours = new Set(Object.values(c?.keys ?? {}).map((k) => k.groupPublicKey));
-  return Object.values(id?.keys ?? {}).filter((k) => !k.disabled && Object.hasOwn(c?.keys ?? {}, k.slot) && !ours.has(k.publicKey));
+  const order = ceremonies().map((x) => x.cid);
+  const older = (k) => order.indexOf(k.cid) < order.indexOf(c?.cid);
+  return Object.values(id?.keys ?? {}).filter((k) => !k.disabled && Object.hasOwn(c?.keys ?? {}, k.slot) && !ours.has(k.publicKey) && older(k));
 }
 
 function keysViewFor(c) {
@@ -474,7 +476,7 @@ function identityView() {
       </dl>
       ${(() => { const n = proposals().filter(canSign).length; return n ? `<div class="dh-notice dh-notice--warn pending"><p><strong>${n === 1 ? '1 proposal needs' : `${n} proposals need`} your signature.</strong></p><button class="dh-btn dh-btn--primary" data-action="view" data-view="proposals">Review ${n === 1 ? 'it' : 'them'}</button></div>` : ''; })()}
       <details class="dh-disclosure" id="id-keys"><summary><span>The identity's keys</span></summary>${keyTable(Object.values(id.keys))}</details>
-      ${topUpError ? `<div class="dh-notice dh-notice--error topup-error"><p><strong>Adding funds failed.</strong> ${esc(topUpError)}</p><div class="dh-actions"><button class="dh-btn dh-btn--sm" data-action="copy" data-text="${esc(topUpError)}">Copy message</button><button class="dh-btn dh-btn--sm dh-btn--quiet" data-action="dismiss-topup-error">Dismiss</button></div></div>` : ''}
+      ${topUpError?.identityId === id.identityId ? `<div class="dh-notice dh-notice--error topup-error"><p><strong>Adding funds failed.</strong> ${esc(topUpError.message)}</p><div class="dh-actions"><button class="dh-btn dh-btn--sm" data-action="copy" data-text="${esc(topUpError.message)}">Copy message</button><button class="dh-btn dh-btn--sm dh-btn--quiet" data-action="dismiss-topup-error">Dismiss</button></div></div>` : ''}
       ${topping && !readOnly() ? topUpForm(id) : ''}
       <div class="dh-actions">${proposals().some(canSign) || topping ? '' : '<button class="dh-btn dh-btn--primary" data-action="view" data-view="proposals">Go to proposals</button>'}${readOnly() || topping ? '' : '<button class="dh-btn" data-action="show-topup">Add funds</button>'}<button class="dh-btn" data-action="read-identity" data-id="${esc(id.identityId)}">Check on Platform</button></div>
     </section>`;
@@ -835,7 +837,7 @@ const topUp = (body) => act('Add funds', async () => {
   try {
     r = await api('POST', '/api/identity/topup', body);
   } catch (e) {
-    topUpError = e.message;
+    topUpError = { identityId: body.identityId, message: e.message };
     throw new Error('the details stay on this page until you dismiss them');
   }
   topping = false;
@@ -960,7 +962,7 @@ document.addEventListener('submit', async (e) => {
         showDialog(`<header class="dlg__head"><h2 class="dlg__title">Add ${esc(expect)} DASH on Mainnet</h2></header>
           <p class="dlg__lede">${reuse ? `Your page retries your earlier asset lock <code>${esc(short(reuse.txid, 16))}</code> of the same amount, which is not marked as used yet, and adds it` : 'Your page builds an asset lock from your funding address, sends it, and adds it'} to the group's identity <code>${esc(form.dataset.id)}</code>. Nobody else needs to sign.</p>
           ${mainnetGate(reuse ? `This adds ${esc(expect)} DASH that is already locked. Nothing new is spent from your address.` : `This spends ${esc(expect)} DASH from your address, plus a small network fee.`, expect)}
-          <div class="dh-actions dh-actions--end dlg__foot"><button class="dh-btn" data-action="close">Not now</button><button class="dh-btn dh-btn--destructive" data-action="topup-confirmed" data-network="${esc(network)}" data-id="${esc(form.dataset.id)}" data-duffs="${duffs}" data-expect="${esc(expect)}">${reuse ? 'Add real DASH' : 'Lock real DASH'}</button></div>`);
+          <div class="dh-actions dh-actions--end dlg__foot"><button class="dh-btn" data-action="close">Not now</button><button class="dh-btn dh-btn--destructive" data-action="topup-confirmed" data-network="${esc(network)}" data-id="${esc(form.dataset.id)}" data-duffs="${duffs}"${reuse ? ` data-reuse="${esc(reuse.txid)}"` : ''} data-expect="${esc(expect)}">${reuse ? 'Add real DASH' : 'Lock real DASH'}</button></div>`);
         return;
       }
       topUp({ identityId: form.dataset.id, duffs });
@@ -1025,7 +1027,7 @@ document.addEventListener('click', (e) => {
     case 'topup-confirmed':
       if (!gatePassed(b.dataset.expect, b.dataset.network)) break;
       dialog.close();
-      topUp({ identityId: b.dataset.id, duffs: Number(b.dataset.duffs), confirmMainnet: true });
+      topUp({ identityId: b.dataset.id, duffs: Number(b.dataset.duffs), confirmMainnet: true, ...(b.dataset.reuse ? { reuseTxid: b.dataset.reuse } : {}) });
       break;
     case 'rotate': {
       const c = ceremonies().find((x) => x.cid === b.dataset.cid);
