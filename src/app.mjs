@@ -72,12 +72,13 @@ async function observed(sdk, intent, derived) {
 // read (landed) that shows the change. The wait endpoint can time out for minutes after the block is in.
 // Once a node has taken the transition, only a consensus error (codes from 10000; DAPI's own failures carry
 // gRPC codes) is a refusal; anything else leaves the outcome open. With needsAnswer the read alone settles
-// nothing, because it cannot tell a transition that ran from one refused in its block.
-async function settle(sdk, st, landed, { pollMs = 3000, patienceMs = SETTLE_MS, readsAfterAnswer = 10, needsAnswer = false } = {}) {
+// nothing, because it cannot tell this transition from another on its nonce, or one that ran from one refused
+// in its block. With send false nothing is broadcast: Platform is only asked what became of these exact bytes.
+async function settle(sdk, st, landed, { pollMs = 3000, patienceMs = SETTLE_MS, readsAfterAnswer = 10, needsAnswer = false, send = true } = {}) {
   let answer = null;
   let sendError = null;
   try {
-    await sdk.stateTransitions.broadcastStateTransition(st);
+    if (send) await sdk.stateTransitions.broadcastStateTransition(st);
   } catch (e) {
     if (!unsure(e)) return { refused: e };
     sendError = e;
@@ -88,14 +89,14 @@ async function settle(sdk, st, landed, { pollMs = 3000, patienceMs = SETTLE_MS, 
   for (;;) {
     const heard = answer;
     if (heard?.error && consensus(heard.error)) return { refused: heard.error };
-    const accepted = Boolean(heard) && (heard.ok || SNAPSHOT.test(errorText(heard.error)));
+    const accepted = Boolean(heard) && (heard.ok || heard.error?.name === 'ExecutionNotProved');
     const lastError = (heard?.error && !accepted ? heard.error : sendError) ?? null;
     const seen = await landed().catch(() => false);
     if (seen && (accepted || !needsAnswer)) {
       if (!answer) await Promise.race([answered, sleep(pollMs)]);
       return answer?.error && consensus(answer.error) ? { refused: answer.error } : { landed: true };
     }
-    const final = seen || (heard && !(heard.error && unsure(heard.error)));
+    const final = heard && !(heard.error && unsure(heard.error));
     if (final && ++reads >= readsAfterAnswer) return accepted ? { unseen: true, proved: heard.ok === true } : { unknown: lastError, seen };
     if (Date.now() >= until) return { unknown: lastError, seen };
     await sleep(pollMs);
@@ -657,26 +658,34 @@ export class Session {
     const sdk = await this.sdk(p.body.network);
     const stHash = built.st.hash(false);
     const spends = SPENDS.includes(intent.type);
-    const rival = Object.values(s.proposals).find((q) => q.id !== p.id && q.status !== 'invalid' && sameNonce(q.body.intent, intent));
+    const rivals = Object.values(s.proposals).filter((q) => q.id !== p.id && q.status !== 'invalid' && sameNonce(q.body.intent, intent));
+    const rival = rivals[0];
+    const needsAnswer = spends || rivals.some((q) => ['ready', 'executed'].includes(q.status));
     const seen = () => observed(sdk, intent, built.derived);
     const used = await retry(seen).catch(() => false);
     const mine = p.broadcasts.some((b) => b.from === this.keys.authPub && b.result.ok === true && b.result.confirmed === true);
     const open = (message, last) => ({ ok: false, stHash, unknown: true, error: `Outcome unknown: ${message}${last ? ` Last error from Platform: ${errorText(last)}` : ''}` });
+    const timing = { pollMs: this.pollMs, patienceMs: this.settleMs };
     let result;
     if (used && !rival && (!spends || mine)) {
       result = { ok: true, stHash, confirmed: true, note: intent.type === 'identity-create' ? 'the identity already exists; not broadcast again' : spends ? 'already on Platform: you confirmed this proposal when you sent it, and its nonce is used; not broadcast again' : 'already on Platform: a proved read shows this change; not broadcast again' };
     } else if (used) {
-      result = open(rival
-        ? `nothing was sent now. Platform already shows a change with this nonce, and proposal ${rival.id.slice(0, 12)} in this group uses the same nonce, so it could be from either. Check on Platform which one went through before proposing again.`
-        : p.executedBy?.result.confirmed === true
-          ? `nothing was sent now. This transaction's nonce is already used on Platform, and ${s.hellos[p.executedBy.from]?.name ?? 'another member'} recorded sending and confirming this proposal. Your own read cannot tell a transfer that went through from one refused when it ran, so ask them or check the recipient.`
-          : 'nothing was sent now, because this transaction\'s nonce is already used on Platform and it can no longer apply. Either an earlier attempt to send it went through, or it was refused when it ran, or another transaction used the nonce. Check the recipient before proposing it again.');
+      const out = await settle(sdk, built.st, async () => true, { ...timing, needsAnswer: true, send: false });
+      if (out.landed) result = { ok: true, stHash, confirmed: true, note: 'already on Platform: Platform reports that this exact transaction ran; not broadcast again' };
+      else if (out.refused) result = { ok: false, stHash, error: errorText(out.refused) };
+      else {
+        result = open(rival
+          ? `nothing was sent now. Platform already shows a change with this nonce, and proposal ${rival.id.slice(0, 12)} in this group uses the same nonce, so it could be from either, and Platform did not say what became of this one. Check on Platform which one went through before proposing again.`
+          : p.executedBy?.result.confirmed === true
+            ? `nothing was sent now. This transaction's nonce is already used on Platform, and ${s.hellos[p.executedBy.from]?.name ?? 'another member'} recorded sending and confirming this proposal, but Platform did not say what became of it when asked now. Ask them, check the recipient, or try again in a minute.`
+            : 'nothing was sent now, because this transaction\'s nonce is already used on Platform and it can no longer apply, and Platform did not say what became of it. Either an earlier attempt to send it went through, or it was refused when it ran, or another transaction used the nonce. Try again in a minute, or check the recipient, before proposing it again.', out.unknown);
+      }
     } else {
-      const out = await settle(sdk, built.st, seen, { pollMs: this.pollMs, patienceMs: this.settleMs, needsAnswer: spends });
+      const out = await settle(sdk, built.st, seen, { ...timing, needsAnswer });
       if (out.landed) result = { ok: true, stHash, confirmed: true };
       else if (out.refused) result = { ok: false, stHash, error: errorText(out.refused) };
-      else if (spends && out.seen) result = open('Platform used this transaction\'s nonce but did not answer whether it went through, and a transaction that is refused when it runs uses its nonce too. Check the recipient before proposing it again.', out.unknown);
-      else result = open(`the transaction was sent${out.unseen ? `, and Platform answered${out.proved ? ' that it ran' : ''}` : ''}, but a proved read does not show the change yet. It may still go through, so do not propose it again. Broadcast this same proposal again in a minute: the signed transaction cannot apply twice, and if it already went through that is reported as already on Platform.`, out.unknown);
+      else if (needsAnswer && out.seen) result = open(`Platform used this transaction's nonce but did not answer whether it was this transaction and whether it went through${spends ? '; a transaction that is refused when it runs uses its nonce too' : ''}. Do not propose it again yet. Broadcast this same proposal again in a minute: nothing is sent twice, and Platform is asked what became of it.`, out.unknown);
+      else result = open(`the transaction was sent${out.unseen ? `, and Platform answered${out.proved ? ' that it ran' : ''}` : ''}, but a proved read does not show the change yet. It may still go through, so do not propose it again. Broadcast this same proposal again in a minute: the signed transaction cannot apply twice, and if it already went through you are told so.`, out.unknown);
     }
     if (result.ok && intent.type === 'identity-create') {
       this.assetLockJournal(p.body.network).update((all) => {

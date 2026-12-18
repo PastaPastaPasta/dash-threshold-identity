@@ -384,6 +384,24 @@ async function rejectedInstantRegistration(t, onReject) {
   return { s, first, chain };
 }
 
+test('an identity create whose outcome is unknown asks for neither a new lock nor a replacement proposal', async (t) => {
+  const chain = fakeChain({ instant: true, utxos: [fundingCoin(500000)] });
+  const sdk = fakeSdk();
+  sdk.stateTransitions = { broadcastStateTransition: async () => {}, waitForResponse: async () => { throw Object.assign(new Error('Failed to wait for state transition result: 10513 Instant lock proof signature is invalid'), { name: 'Generic', code: -1 }); } };
+  const { s } = session(t, chain, sdk);
+  Object.assign(s, { pollMs: 1, settleMs: 40 });
+  const first = await s.proposeIdentityCreate({ cid, duffs: 250000 });
+  for (const p of ps.slice(0, 2)) await s.post([approve(p.seed, p.keys, ROOM, s.state(), first.id)]);
+  const result = await s.execute(first.id);
+  assert.equal(result.ok, false);
+  assert.equal(result.unknown, true);
+  assert.equal(result.replacement, undefined);
+  assert.doesNotMatch(result.error, /new lock|ChainLock/);
+  assert.match(result.error, /^Outcome unknown: the transaction was sent, but a proved read does not show the change yet/);
+  assert.equal(identityCreates(s).length, 1);
+  assert.equal(Object.values(s.assetLockJournal(NET).get()).some((r) => r.usedBy), false);
+});
+
 test('a ChainLock timeout preserves the original InstantSend rejection in the proposal history', async (t) => {
   const { s, first, chain } = await rejectedInstantRegistration(t, () => {
     const now = Date.now();

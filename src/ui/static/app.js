@@ -68,7 +68,10 @@ async function act(label, fn, { pending, done } = {}) {
     await refresh();
     return out;
   } catch (e) {
-    say(`${label} failed: ${e.message}`, 'bad');
+    if (e.quiet) {
+      say(e.message, 'bad');
+      await refresh().catch(() => {});
+    } else say(`${label} failed: ${e.message}`, 'bad');
     return undefined;
   } finally {
     busy = null;
@@ -874,10 +877,11 @@ const topUp = (body) => act('Add funds', async () => {
 const broadcast = (id, mainnet = false) => act('Broadcast', async () => {
   const r = await api('POST', '/api/execute', { id, confirmMainnet: mainnet });
   if (r.replacement) await refresh();
+  if (!r.ok && r.unknown) throw Object.assign(new Error('Outcome unknown. Do not propose it again; see the proposal for what to do.'), { quiet: true });
   if (!r.ok) throw new Error(r.error);
   if (idInfo) idInfo.readAt = 0;
   return r;
-}, { pending: 'Combining the signatures and sending the transaction to Platform, then checking it arrived. This can take up to two minutes…', done: 'Done on Platform' });
+}, { pending: 'Combining the signatures and sending the transaction to Platform, then checking it arrived. This can take a few minutes…', done: 'Done on Platform' });
 
 const enteredGroup = () => { verifiedGroup = null; view = null; picking = false; funding = null; newCeremony = false; topping = false; topUpError = null; platform.invite = null; platform.inviteLabel = null; };
 
