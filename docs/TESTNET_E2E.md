@@ -124,3 +124,18 @@ Proved reads afterwards (height 810554):
 - identity nonce 2.
 
 In a local `wrangler dev` build of the hosted page, a plan pasted into the contract field with a wrong `expected.signableSha256` was refused with both hashes shown, and the correct plan was proposed and showed the group it joins.
+
+### The full Yappr set from the same identity
+
+Yappr's `register-app-connect-contracts.mjs --plan --export-proposals` wrote the six contract plans of its release set for this identity, starting at its next nonce (3), with `--interim notYetUsable --election-windows 1800,1800 --election-delay 300 --challenge-cool-down 1209600`. All six were proposed with `--plan`, approved 2-of-3 with `--plan` and `--accept-contract-groups`, and broadcast in order, a different member proposing each:
+
+| Nonce | Plan | Contract | Transition hash |
+|---|---|---|---|
+| 3 | `app`: registers group `H7JU9YfV2dTZiAP19QBFipvZBzdsowsvUgemfcnkjpx8` and joins it | `5dj8QvqL37UvM4K4K2GLfE7uSMZREPDYVjP4Dq1FnYMS` | `90f70a6a…fbb8` |
+| 4 | `social` (v21, 18,546 bytes unsigned) | `HgzdGUZJXGbGNYaoCoCo1R7UJtwPaxUmFKb2w4aM8iW5` | `2672b90b…06fa` |
+| 5 | `blocks` | `DKePEqY5VizCr2RPCVoiXyAz3nJVPZ3nFUMzmy7hcRTS` | `6e33b875…b2cd` |
+| 6 | `dmV5` | `8CzjJcgjDieaoU2jCLiwrixNMC81BwMPYix4vru8aPQK` | `876edd99…cff5` |
+| 7 | `pollr` | `2iVY4XNcf5kFhTjfPhERZRHWJEU5sokvFGFcSZYsVY5K` | `979c4eee…e623` |
+| 8 | `passkeyVault` | `9AHV5hjiipcpPn2A2hXFQKZmsnqTPxzLuDTMix9apBCV` | `1cb6be5e…31b6` |
+
+Every contract id, the group id and every signable SHA-256 equalled the plan's `expected`. Proved reads at height 810597: the group is owned by the identity with no admins, each of the six contracts is owned by the identity and is a whole-contract member of the group, the group's member list holds all six, and the identity nonce is 8. The six creates cost 160.97e9 credits (Yappr's estimate: 162.49e9).
