@@ -87,16 +87,17 @@ test('a key change follows Platform\'s master key rule before anyone signs', asy
 
 const LANDED = 10n + 20000000n * 1000n - TOPUP_FEE_ALLOWANCE;
 
-function topUpSession({ broadcast, balances }) {
+function topUpSession({ broadcast, balances, wait = async () => {} }) {
   const s = new Session({ mnemonic: MNEMONICS[0], passphrase: 'TREZOR' });
   const used = [];
   const reads = [...balances];
   const sdk = {
     identities: { fetch: async () => ({ id: ID }), balance: async () => (reads.length > 1 ? reads.shift() : reads[0]) },
-    stateTransitions: { broadcastAndWait: broadcast },
+    stateTransitions: { broadcastStateTransition: broadcast, waitForResponse: wait },
   };
   Object.assign(s, {
     pollMs: 1,
+    settleMs: 40,
     sync: async () => {},
     identity: () => ({ identityId: ID, network: 'testnet', keys: {} }),
     sdk: async () => sdk,
@@ -151,6 +152,19 @@ test('a top-up that lands is marked used; one whose balance never rises names it
   const unconfirmed = topUpSession({ broadcast: async () => { throw new Error('timeout waiting for the result'); }, balances: [10n, 10n, LANDED] });
   assert.equal((await unconfirmed.s.topUp({ identityId: ID, duffs: 20000000 })).balanceAfter, LANDED);
   assert.deepEqual(unconfirmed.used, [`topup:${ID}`]);
+});
+
+test('a top-up does not wait on a result that never comes: the balance decides', async () => {
+  const never = () => new Promise(() => {});
+  const risen = topUpSession({ broadcast: async () => {}, wait: never, balances: [10n, 10n, LANDED] });
+  risen.s.settleMs = 60000;
+  const started = Date.now();
+  assert.equal((await risen.s.topUp({ identityId: ID, duffs: 20000000 })).balanceAfter, LANDED);
+  assert.ok(Date.now() - started < 5000);
+  assert.deepEqual(risen.used, [`topup:${ID}`]);
+  const silent = topUpSession({ broadcast: async () => {}, wait: never, balances: [10n] });
+  await assert.rejects(silent.s.topUp({ identityId: ID, duffs: 20000000 }), /may not have taken the top-up of asset lock 4fef4dde.*Platform did not confirm the top-up.*if it did not rise, to retry/);
+  assert.deepEqual(silent.used, []);
 });
 
 test('a top-up retried with the same amount reuses the journaled lock instead of building another', async (t) => {

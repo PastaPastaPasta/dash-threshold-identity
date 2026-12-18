@@ -17,6 +17,11 @@ const SNAPSHOT = /ExecutionNotProved|affected.?state/i;
 const STALE_INSTANT = /\b10513\b|InvalidInstantAssetLockProofSignature|instant lock proof signature is invalid/i;
 const CONSUMED = /already completely used/i;
 const DEAD_LOCK = /only has \d+ credits left|is trying to be replayed/i;
+const UNSURE = /deadline|timed? ?out|transport|unavailable|unconfirmed|no available addresses|already in (mempool|chain)|connection|network error|failed to fetch/i;
+const SPENDS = ['credit-transfer', 'credit-withdrawal'];
+const consensus = (e) => Number(e?.code) >= 10000;
+const unsure = (e) => !consensus(e) && UNSURE.test(errorText(e));
+export const SETTLE_MS = 120000;
 export const TOPUP_FEE_ALLOWANCE = 50000n * 1000n;
 const resumable = (all, kind, duffs) => Object.values(all).filter((r) => r.kind === kind && !r.usedBy && !r.abandoned && (kind === 'registration' ? r.duffs >= core.MIN_IDENTITY_CREATE_DUFFS : r.duffs === duffs)).sort((a, b) => a.index - b.index);
 
@@ -63,16 +68,39 @@ async function observed(sdk, intent, derived) {
   }
 }
 
-async function confirmOnChain(sdk, intent, derived, attempts = 10) {
-  for (let i = 0; i < attempts; i++) {
-    try {
-      if (await observed(sdk, intent, derived)) return true;
-    } catch {
-      /* retry */
-    }
-    await sleep(3000);
+// Sends a signed transition, then takes whichever comes first: Platform's own answer to the wait, or a proved
+// read (landed) that shows the change. The wait endpoint can time out for minutes after the block is in.
+// Once a node has taken the transition, only a consensus error (codes from 10000; DAPI's own failures carry
+// gRPC codes) is a refusal; anything else leaves the outcome open. With needsAnswer the read alone settles
+// nothing, because it cannot tell this transition from another on its nonce, or one that ran from one refused
+// in its block. With send false nothing is broadcast: Platform is only asked what became of these exact bytes.
+async function settle(sdk, st, landed, { pollMs = 3000, patienceMs = SETTLE_MS, readsAfterAnswer = 10, needsAnswer = false, send = true } = {}) {
+  let answer = null;
+  let sendError = null;
+  try {
+    if (send) await sdk.stateTransitions.broadcastStateTransition(st);
+  } catch (e) {
+    if (!unsure(e)) return { refused: e };
+    sendError = e;
   }
-  return false;
+  const answered = Promise.resolve().then(() => sdk.stateTransitions.waitForResponse(st)).then(() => { answer = { ok: true }; }, (e) => { answer = { error: e }; });
+  const until = Date.now() + patienceMs;
+  let reads = 0;
+  for (;;) {
+    const heard = answer;
+    if (heard?.error && consensus(heard.error)) return { refused: heard.error };
+    const accepted = Boolean(heard) && (heard.ok || heard.error?.name === 'ExecutionNotProved');
+    const lastError = (heard?.error && !accepted ? heard.error : sendError) ?? null;
+    const seen = await landed().catch(() => false);
+    if (seen && (accepted || !needsAnswer)) {
+      if (!answer) await Promise.race([answered, sleep(pollMs)]);
+      return answer?.error && consensus(answer.error) ? { refused: answer.error } : { landed: true };
+    }
+    const final = heard && !(heard.error && unsure(heard.error));
+    if (final && ++reads >= readsAfterAnswer) return accepted ? { unseen: true, proved: heard.ok === true } : { unknown: lastError, seen };
+    if (Date.now() >= until) return { unknown: lastError, seen };
+    await sleep(pollMs);
+  }
 }
 
 // A room id commits to its creator, name and creation time, so only the creator's own hello can name it.
@@ -90,6 +118,9 @@ function coreAddressHash(network, address) {
     throw new Error(`${address} is not a ${networkOf(network).label} Core address (${e.message})`);
   }
 }
+
+const nonceKey = (i) => ((i?.nonce ?? i?.identityNonce) !== undefined ? `identity|${i.identityId ?? i.ownerId}|${i.nonce ?? i.identityNonce}` : i?.identityContractNonce !== undefined ? `contract|${i.ownerId}|${i.contractId}|${i.identityContractNonce}` : null);
+const sameNonce = (a, b) => nonceKey(a) !== null && nonceKey(a) === nonceKey(b);
 
 const rejectors = (s, r, p) => {
   const c = getOwn(s.ceremonies, r.cid);
@@ -201,7 +232,7 @@ export class Session {
       proposer: s.hellos[p.from]?.name ?? p.from.slice(0, 12), summary: safeDescribe(p.body.intent), note: p.body.note, intent: p.body.intent,
       requirements: p.requirements.map((r) => ({ key: r.key, slot: r.slot, threshold: r.threshold, approvals: Object.keys(r.shares).map(Number), invalid: r.invalidShares, rejected: rejectors(s, r, p) })),
       approvedByMe: Object.hasOwn(p.approvals, this.keys.authPub), rejectedByMe: Object.hasOwn(p.rejections, this.keys.authPub), rejections: Object.entries(p.rejections).map(([k, v]) => ({ by: s.hellos[k]?.name ?? k.slice(0, 12), reason: v.reason })),
-      broadcasts: p.broadcasts.map((b) => ({ at: b.at, by: s.hellos[b.from]?.name ?? b.from.slice(0, 12), ok: b.result.ok === true, error: typeof b.result.error === 'string' ? b.result.error : undefined, stHash: typeof b.result.stHash === 'string' ? b.result.stHash : undefined })), derived: p.body.derived,
+      broadcasts: p.broadcasts.map((b) => ({ at: b.at, by: s.hellos[b.from]?.name ?? b.from.slice(0, 12), ok: b.result.ok === true, unknown: b.result.unknown === true, error: typeof b.result.error === 'string' ? b.result.error : undefined, stHash: typeof b.result.stHash === 'string' ? b.result.stHash : undefined })), derived: p.body.derived,
     };
   }
 
@@ -626,29 +657,43 @@ export class Session {
     }
     const sdk = await this.sdk(p.body.network);
     const stHash = built.st.hash(false);
+    const spends = SPENDS.includes(intent.type);
+    const rivals = Object.values(s.proposals).filter((q) => q.id !== p.id && q.status !== 'invalid' && sameNonce(q.body.intent, intent));
+    const rival = rivals[0];
+    const needsAnswer = spends || rivals.some((q) => ['ready', 'executed'].includes(q.status));
+    const seen = () => observed(sdk, intent, built.derived);
+    const used = await retry(seen).catch(() => false);
+    const mine = p.broadcasts.some((b) => b.from === this.keys.authPub && b.result.ok === true && b.result.confirmed === true);
+    const open = (message, last) => ({ ok: false, stHash, unknown: true, error: `Outcome unknown: ${message}${last ? ` Last error from Platform: ${errorText(last)}` : ''}` });
+    const timing = { pollMs: this.pollMs, patienceMs: this.settleMs };
     let result;
-    if (intent.type === 'identity-create' && (await observed(sdk, intent, built.derived).catch(() => false))) {
-      result = { ok: true, stHash, note: 'the identity already exists; not broadcast again' };
+    if (used && !rival && (!spends || mine)) {
+      result = { ok: true, stHash, confirmed: true, note: intent.type === 'identity-create' ? 'the identity already exists; not broadcast again' : spends ? 'already on Platform: you confirmed this proposal when you sent it, and its nonce is used; not broadcast again' : 'already on Platform: a proved read shows this change; not broadcast again' };
+    } else if (used) {
+      const out = await settle(sdk, built.st, async () => true, { ...timing, needsAnswer: true, send: false });
+      if (out.landed) result = { ok: true, stHash, confirmed: true, note: 'already on Platform: Platform reports that this exact transaction ran; not broadcast again' };
+      else if (out.refused) result = { ok: false, stHash, error: errorText(out.refused) };
+      else {
+        result = open(rival
+          ? `nothing was sent now. Platform already shows a change with this nonce, and proposal ${rival.id.slice(0, 12)} in this group uses the same nonce, so it could be from either, and Platform did not say what became of this one. Check on Platform which one went through before proposing again.`
+          : p.executedBy?.result.confirmed === true
+            ? `nothing was sent now. This transaction's nonce is already used on Platform, and ${s.hellos[p.executedBy.from]?.name ?? 'another member'} recorded sending and confirming this proposal, but Platform did not say what became of it when asked now. Ask them, check the recipient, or try again in a minute.`
+            : 'nothing was sent now, because this transaction\'s nonce is already used on Platform and it can no longer apply, and Platform did not say what became of it. Either an earlier attempt to send it went through, or it was refused when it ran, or another transaction used the nonce. Try again in a minute, or check the recipient, before proposing it again.', out.unknown);
+      }
     } else {
-      try {
-        await sdk.stateTransitions.broadcastAndWait(built.st);
-        result = { ok: true, stHash };
-      } catch (e) {
-        const text = errorText(e);
-        result = SNAPSHOT.test(text) ? { ok: true, stHash, note: 'accepted; result returned as an affected-state snapshot' } : { ok: false, stHash, error: text };
-      }
+      const out = await settle(sdk, built.st, seen, { ...timing, needsAnswer });
+      if (out.landed) result = { ok: true, stHash, confirmed: true };
+      else if (out.refused) result = { ok: false, stHash, error: errorText(out.refused) };
+      else if (needsAnswer && out.seen) result = open(`Platform used this transaction's nonce but did not answer whether it was this transaction and whether it went through${spends ? '; a transaction that is refused when it runs uses its nonce too' : ''}. Do not propose it again yet. Broadcast this same proposal again in a minute: nothing is sent twice, and Platform is asked what became of it.`, out.unknown);
+      else result = open(`the transaction was sent${out.unseen ? `, and Platform answered${out.proved ? ' that it ran' : ''}` : ''}, but a proved read does not show the change yet. It may still go through, so do not propose it again. Broadcast this same proposal again in a minute: the signed transaction cannot apply twice, and if it already went through you are told so.`, out.unknown);
     }
-    if (result.ok) {
-      result.confirmed = await confirmOnChain(sdk, intent, built.derived);
-      if (result.confirmed && intent.type === 'identity-create') {
-        this.assetLockJournal(p.body.network).update((all) => {
-          const rec = all[`registration/${intent.assetLockProof.keyIndex}`];
-          if (rec?.txid === intent.assetLockProof.txid) rec.usedBy = p.id;
-        });
-      }
-      if (!result.confirmed) Object.assign(result, { ok: false, error: 'broadcast returned, but a proved read does not show the change' });
+    if (result.ok && intent.type === 'identity-create') {
+      this.assetLockJournal(p.body.network).update((all) => {
+        const rec = all[`registration/${intent.assetLockProof.keyIndex}`];
+        if (rec?.txid === intent.assetLockProof.txid) rec.usedBy = p.id;
+      });
     }
-    if (!result.ok && intent.type === 'identity-create' && intent.assetLockProof.instantLock && STALE_INSTANT.test(result.error)) {
+    if (!result.ok && !result.unknown && intent.type === 'identity-create' && intent.assetLockProof.instantLock && STALE_INSTANT.test(result.error)) {
       try {
         const { txid, vout, keyIndex, funder } = intent.assetLockProof;
         const { coreChainLockedHeight } = await core.waitForAssetLock(p.body.network, () => sdk, txid);
@@ -660,7 +705,7 @@ export class Session {
       } catch (e) {
         result.error += ` (ChainLock recovery failed: ${errorText(e)})`;
       }
-    } else if (!result.ok && intent.type === 'identity-create') result.error = `${result.error} (asset lock ${intent.assetLockProof.txid}:${intent.assetLockProof.vout}; if Platform keeps refusing it, propose again with a new lock)`;
+    } else if (!result.ok && !result.unknown && intent.type === 'identity-create') result.error = `${result.error} (asset lock ${intent.assetLockProof.txid}:${intent.assetLockProof.vout}; if Platform keeps refusing it, propose again with a new lock)`;
     result.signers = Object.fromEntries(Object.entries(signatures).map(([k, v]) => [k, v.signers]));
     await this.post([participant.recordBroadcast(this.keys, this.data.room, p.id, result)]);
     return { id: p.id, ...result, derived: p.body.derived };
@@ -678,18 +723,21 @@ export class Session {
     assert(await retry(() => sdk.identities.fetch(id.identityId)), `identity ${id.identityId} does not exist on ${id.network}`);
     if (reuseTxid !== undefined) assert(!newLock && index === undefined && this.reusableTopUpLock(id.network, duffs)?.txid === reuseTxid, `asset lock ${reuseTxid} is no longer waiting to be added, so nothing was spent; add funds again to see what it would spend now`);
     const lock = await this.assetLock(id.network, { duffs, kind: 'topup', index, newLock, confirmMainnet });
+    const before = (await retry(() => sdk.identities.balance(id.identityId))) ?? 0n;
+    const risen = async () => ((await sdk.identities.balance(id.identityId)) ?? 0n) - before >= expected;
     const send = async (proof) => {
       const st = await core.topUpTransition({ network: id.network, seed: this.seed, index: lock.index, identityId: id.identityId, proof });
-      await sdk.stateTransitions.broadcastAndWait(st);
+      const out = await settle(sdk, st, risen, { pollMs: this.pollMs, patienceMs: this.settleMs, readsAfterAnswer: 1 });
+      if (out.refused) throw out.refused;
+      if (out.unknown !== undefined) throw new Error(`Platform did not confirm the top-up${out.unknown ? ` (${errorText(out.unknown)})` : ''}`);
     };
-    const before = (await retry(() => sdk.identities.balance(id.identityId))) ?? 0n;
+    const expected = BigInt(lock.duffs) * 1000n - TOPUP_FEE_ALLOWANCE > 0n ? BigInt(lock.duffs) * 1000n - TOPUP_FEE_ALLOWANCE : 1n;
     const what = `asset lock ${lock.txid} (${lock.duffs} duffs, top-up key ${lock.index})`;
     const cli = `dti identity topup --identity ${id.identityId} --index ${lock.index}${id.network === 'mainnet' ? ' --confirm-mainnet' : ''}`;
     const passphrase = this.hasPassphrase ? ' (add --passphrase-file FILE, a file holding your BIP39 passphrase, to each command)' : '';
     const again = this.forgetsLocks
       ? `to retry this lock without spending again, add the same amount again before this page is reloaded or locked. Once the page has been reloaded or locked, use the command-line tool with the same phrase${passphrase}: dti room join ${this.data?.room} --name YOUR_NAME_IN_THE_GROUP --relay ${this.relay ?? this.data?.relay}, then ${cli}`
       : `to retry this lock without spending again, run the same top-up again with --duffs ${lock.duffs}, or ${cli}`;
-    const expected = BigInt(lock.duffs) * 1000n - TOPUP_FEE_ALLOWANCE > 0n ? BigInt(lock.duffs) * 1000n - TOPUP_FEE_ALLOWANCE : 1n;
     const landed = async (tries) => {
       for (let i = 0; i < tries; i++) {
         const now = (await retry(() => sdk.identities.balance(id.identityId))) ?? 0n;
