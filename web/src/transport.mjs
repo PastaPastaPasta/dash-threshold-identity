@@ -41,7 +41,7 @@ export async function api(method, path, body) {
   const handler = table?.[`${method} ${path}`];
   if (!handler) throw new Error(table ? 'unknown action' : 'unlock with your seed phrase first');
   const run = async () => JSON.parse(JSON.stringify(await handler(body ?? {}), jsonReplacer));
-  if (method === 'GET' && path === '/api/status') return run();
+  if (method === 'GET' && (path === '/api/status' || path === '/api/topup-lock')) return run();
   const job = queue.then(run, run);
   queue = job.catch(() => {});
   return job;

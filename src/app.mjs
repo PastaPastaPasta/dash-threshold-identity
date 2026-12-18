@@ -17,6 +17,7 @@ const STALE_INSTANT = /\b10513\b|InvalidInstantAssetLockProofSignature|instant l
 const CONSUMED = /already completely used/i;
 const DEAD_LOCK = /only has \d+ credits left|is trying to be replayed/i;
 export const TOPUP_FEE_ALLOWANCE = 50000n * 1000n;
+const resumable = (all, kind, duffs) => Object.values(all).filter((r) => r.kind === kind && !r.usedBy && !r.abandoned && (kind === 'registration' ? r.duffs >= core.MIN_IDENTITY_CREATE_DUFFS : r.duffs === duffs)).sort((a, b) => a.index - b.index);
 
 function safeDescribe(intent) {
   try {
@@ -315,7 +316,7 @@ export class Session {
     const key = (i) => `${kind}/${i}`;
     if (index !== undefined) assert(!all[key(index)]?.usedBy, `asset lock ${key(index)} was already used`);
     const candidates = newLock ? [] : index !== undefined ? [all[key(index)]].filter(Boolean)
-      : Object.values(all).filter((r) => r.kind === kind && !r.usedBy && !r.abandoned && (kind === 'registration' ? r.duffs >= core.MIN_IDENTITY_CREATE_DUFFS : r.duffs === duffs)).sort((a, b) => a.index - b.index);
+      : resumable(all, kind, duffs);
     let rec = null;
     const save = () => j.update((latest) => {
       const k = `${rec.kind}/${rec.index}`;
@@ -638,8 +639,8 @@ export class Session {
   }
 
   reusableTopUpLock(network, duffs) {
-    const rec = Object.values(this.assetLockJournal(network).get()).find((r) => r.kind === 'topup' && !r.usedBy && !r.abandoned && r.duffs === duffs);
-    return rec ? { txid: rec.txid, index: rec.index, duffs: rec.duffs } : null;
+    const rec = resumable(this.assetLockJournal(network).get(), 'topup', duffs)[0];
+    return rec ? { txid: rec.txid, index: rec.index, duffs: rec.duffs, sent: rec.state !== 'built' } : null;
   }
 
   async topUp({ identityId, duffs, index, newLock = false, confirmMainnet = false }) {
@@ -659,7 +660,7 @@ export class Session {
     const again = this.forgetsLocks
       ? `to retry this lock without spending again, add the same amount again before this page is reloaded or locked. Once the page has been reloaded or locked, use the command-line tool with the same phrase${passphrase}: dti room join ${this.data?.room} --name YOUR_NAME_IN_THE_GROUP --relay ${this.relay ?? this.data?.relay}, then ${cli}`
       : `to retry this lock without spending again, run the same top-up again with --duffs ${lock.duffs}, or ${cli}`;
-    const expected = BigInt(lock.duffs) * 1000n - TOPUP_FEE_ALLOWANCE;
+    const expected = BigInt(lock.duffs) * 1000n - TOPUP_FEE_ALLOWANCE > 0n ? BigInt(lock.duffs) * 1000n - TOPUP_FEE_ALLOWANCE : 1n;
     const landed = async (tries) => {
       for (let i = 0; i < tries; i++) {
         const now = (await retry(() => sdk.identities.balance(id.identityId))) ?? 0n;

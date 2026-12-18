@@ -126,6 +126,10 @@ test('a top-up that lands is marked used; one whose balance never rises names it
   const ok = topUpSession({ broadcast: async () => {}, balances: [10n, 10n, LANDED] });
   const out = await ok.s.topUp({ identityId: ID, duffs: 20000000 });
   assert.equal(out.balanceAfter, LANDED);
+  const tiny = topUpSession({ broadcast: async () => {}, balances: [10n] });
+  tiny.s.assetLock = async () => ({ index: 2, duffs: 40000, txid: 'ab'.repeat(32), vout: 0, markUsed: (by) => tiny.used.push(by) });
+  await assert.rejects(tiny.s.topUp({ identityId: ID, duffs: 40000 }), /balance has not risen yet/);
+  assert.deepEqual(tiny.used, []);
   const short = topUpSession({ broadcast: async () => {}, balances: [10n, LANDED - 1n] });
   await assert.rejects(short.s.topUp({ identityId: ID, duffs: 20000000 }), /balance has not risen yet/);
   assert.deepEqual(short.used, []);
@@ -155,9 +159,18 @@ test('a top-up retried with the same amount reuses the journaled lock instead of
   const s = new Session({ mnemonic: MNEMONICS[0], passphrase: 'TREZOR' });
   const rec = { kind: 'topup', index: 3, duffs: 20000000, txid: 'ab'.repeat(32), vout: 0, state: 'chainlocked', coreChainLockedHeight: 100 };
   s.assetLockJournal('testnet').update((all) => { all['topup/3'] = rec; });
+  assert.deepEqual(s.reusableTopUpLock('testnet', 20000000), { txid: rec.txid, index: 3, duffs: 20000000, sent: true });
+  assert.equal(s.reusableTopUpLock('testnet', 10000000), null);
   const lock = await s.assetLock('testnet', { duffs: 20000000, kind: 'topup' });
   assert.equal(lock.index, 3);
   assert.equal(lock.txid, rec.txid);
   lock.markUsed('topup:consumed');
+  assert.equal(s.reusableTopUpLock('testnet', 20000000), null);
   await assert.rejects(s.assetLock('testnet', { duffs: 20000000, kind: 'topup' }), /no network in this test|Insight/);
+  s.assetLockJournal('testnet').update((all) => {
+    all['topup/7'] = { ...rec, index: 7, txid: 'cd'.repeat(32), state: 'built' };
+    all['topup/5'] = { ...rec, index: 5, txid: 'ef'.repeat(32), state: 'built' };
+    all['topup/4'] = { ...rec, index: 4, txid: '12'.repeat(32), abandoned: 'rejected' };
+  });
+  assert.deepEqual(s.reusableTopUpLock('testnet', 20000000), { txid: 'ef'.repeat(32), index: 5, duffs: 20000000, sent: false });
 });
