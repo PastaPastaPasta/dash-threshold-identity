@@ -27,6 +27,7 @@ export function attach(session) {
     'POST /api/fund/claim': base['POST /api/fund/claim'],
     'POST /api/identity/create': base['POST /api/identity/create'],
     'POST /api/identity/topup': base['POST /api/identity/topup'],
+    'GET /api/topup-lock': pinned('GET /api/topup-lock', { network: session.network }),
     'GET /api/identity': base['GET /api/identity'],
     'POST /api/propose': base['POST /api/propose'],
     'GET /api/review': base['GET /api/review'],
@@ -40,7 +41,7 @@ export async function api(method, path, body) {
   const handler = table?.[`${method} ${path}`];
   if (!handler) throw new Error(table ? 'unknown action' : 'unlock with your seed phrase first');
   const run = async () => JSON.parse(JSON.stringify(await handler(body ?? {}), jsonReplacer));
-  if (method === 'GET' && path === '/api/status') return run();
+  if (method === 'GET' && (path === '/api/status' || path === '/api/topup-lock')) return run();
   const job = queue.then(run, run);
   queue = job.catch(() => {});
   return job;

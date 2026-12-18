@@ -16,6 +16,8 @@ const SNAPSHOT = /ExecutionNotProved|affected.?state/i;
 const STALE_INSTANT = /\b10513\b|InvalidInstantAssetLockProofSignature|instant lock proof signature is invalid/i;
 const CONSUMED = /already completely used/i;
 const DEAD_LOCK = /only has \d+ credits left|is trying to be replayed/i;
+export const TOPUP_FEE_ALLOWANCE = 50000n * 1000n;
+const resumable = (all, kind, duffs) => Object.values(all).filter((r) => r.kind === kind && !r.usedBy && !r.abandoned && (kind === 'registration' ? r.duffs >= core.MIN_IDENTITY_CREATE_DUFFS : r.duffs === duffs)).sort((a, b) => a.index - b.index);
 
 function safeDescribe(intent) {
   try {
@@ -96,6 +98,7 @@ const rejectors = (s, r, p) => {
 export class Session {
   constructor({ mnemonic, passphrase = '', room, relay, log = () => {} }) {
     this.seed = seedFromMnemonic(mnemonic, passphrase);
+    this.hasPassphrase = passphrase !== '';
     this.keys = participantKeys(this.seed);
     this.log = log;
     this.sdks = {};
@@ -313,7 +316,7 @@ export class Session {
     const key = (i) => `${kind}/${i}`;
     if (index !== undefined) assert(!all[key(index)]?.usedBy, `asset lock ${key(index)} was already used`);
     const candidates = newLock ? [] : index !== undefined ? [all[key(index)]].filter(Boolean)
-      : Object.values(all).filter((r) => r.kind === kind && !r.usedBy && !r.abandoned && (kind === 'registration' ? r.duffs >= core.MIN_IDENTITY_CREATE_DUFFS : r.duffs === duffs)).sort((a, b) => a.index - b.index);
+      : resumable(all, kind, duffs);
     let rec = null;
     const save = () => j.update((latest) => {
       const k = `${rec.kind}/${rec.index}`;
@@ -635,11 +638,17 @@ export class Session {
     return { id: p.id, ...result, derived: p.body.derived };
   }
 
-  async topUp({ identityId, duffs, index, newLock = false, confirmMainnet = false }) {
+  reusableTopUpLock(network, duffs) {
+    const rec = resumable(this.assetLockJournal(network).get(), 'topup', duffs)[0];
+    return rec ? { txid: rec.txid, index: rec.index, duffs: rec.duffs, sent: rec.state !== 'built' } : null;
+  }
+
+  async topUp({ identityId, duffs, index, newLock = false, confirmMainnet = false, reuseTxid }) {
     await this.sync();
     const id = this.identity(identityId);
     const sdk = await this.sdk(id.network);
     assert(await retry(() => sdk.identities.fetch(id.identityId)), `identity ${id.identityId} does not exist on ${id.network}`);
+    if (reuseTxid !== undefined) assert(!newLock && index === undefined && this.reusableTopUpLock(id.network, duffs)?.txid === reuseTxid, `asset lock ${reuseTxid} is no longer waiting to be added, so nothing was spent; add funds again to see what it would spend now`);
     const lock = await this.assetLock(id.network, { duffs, kind: 'topup', index, newLock, confirmMainnet });
     const send = async (proof) => {
       const st = await core.topUpTransition({ network: id.network, seed: this.seed, index: lock.index, identityId: id.identityId, proof });
@@ -648,13 +657,15 @@ export class Session {
     const before = (await retry(() => sdk.identities.balance(id.identityId))) ?? 0n;
     const what = `asset lock ${lock.txid} (${lock.duffs} duffs, top-up key ${lock.index})`;
     const cli = `dti identity topup --identity ${id.identityId} --index ${lock.index}${id.network === 'mainnet' ? ' --confirm-mainnet' : ''}`;
+    const passphrase = this.hasPassphrase ? ' (add --passphrase-file FILE, a file holding your BIP39 passphrase, to each command)' : '';
     const again = this.forgetsLocks
-      ? `to retry this lock without spending again, add the same amount again before this page is reloaded or locked. After that, use the command-line tool with the same phrase: dti room join ${this.data?.room} --name NAME --relay ${this.relay ?? this.data?.relay}, then ${cli}`
+      ? `to retry this lock without spending again, add the same amount again before this page is reloaded or locked. Once the page has been reloaded or locked, use the command-line tool with the same phrase${passphrase}: dti room join ${this.data?.room} --name YOUR_NAME_IN_THE_GROUP --relay ${this.relay ?? this.data?.relay}, then ${cli}`
       : `to retry this lock without spending again, run the same top-up again with --duffs ${lock.duffs}, or ${cli}`;
+    const expected = BigInt(lock.duffs) * 1000n - TOPUP_FEE_ALLOWANCE > 0n ? BigInt(lock.duffs) * 1000n - TOPUP_FEE_ALLOWANCE : 1n;
     const landed = async (tries) => {
       for (let i = 0; i < tries; i++) {
         const now = (await retry(() => sdk.identities.balance(id.identityId))) ?? 0n;
-        if (now > before) {
+        if (now - before >= expected) {
           lock.markUsed(`topup:${id.identityId}`);
           return { identityId: id.identityId, assetLock: lock.txid, duffs: lock.duffs, balanceBefore: before, balanceAfter: now };
         }
@@ -671,10 +682,10 @@ export class Session {
     } catch (e) {
       const text = errorText(e);
       if (CONSUMED.test(text)) {
-        const done = await landed(1);
+        const done = await landed(3);
         if (done) return done;
         lock.markUsed('topup:consumed');
-        throw new Error(`${what} was already added to an identity earlier, so it is now marked used and nothing was sent for it this time. Check the identity's balance before adding funds again`, { cause: e });
+        throw new Error(`${what} was already added to an identity earlier, so it is now marked used and nothing was added from it this time. Check the identity's balance before adding funds again`, { cause: e });
       }
       if (DEAD_LOCK.test(text)) {
         lock.markUsed('topup:refused');
