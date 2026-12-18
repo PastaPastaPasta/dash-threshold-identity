@@ -9,7 +9,7 @@ import { reduce } from '../src/state.mjs';
 import { propose, approve } from '../src/participant.mjs';
 import { makeProposalBody, reviewProposal, dpnsChecks } from '../src/proposals.mjs';
 import { buildTransition, decodeTransition, describeIntent, validateIntent, expectedLevels } from '../src/platform/transitions.mjs';
-import { DPNS_CONTRACT_ID, DPNS_FEE_ALLOWANCE, bareLabel, isValidLabel, normalizeLabel, isContestedLabel, preorderHashes, dpnsProblems, dpnsRules, dpnsPartner } from '../src/platform/dpns.mjs';
+import { DPNS_CONTRACT_ID, DPNS_FEE_ALLOWANCE, bareLabel, isValidLabel, normalizeLabel, isContestedLabel, preorderHashes, dpnsProblems, dpnsRules, dpnsPartner, contestOf, enteredBy } from '../src/platform/dpns.mjs';
 import { sdkModule } from '../src/platform/sdk.mjs';
 import { Session } from '../src/app.mjs';
 import { NetworkSession } from '../web/src/session.mjs';
@@ -157,19 +157,30 @@ test('review rebuilds each step, links it to the other one, and takes only a CRI
   assert.deepEqual((await reviewProposal(critical.s, critical.ids[0])).problems, []);
 });
 
-test('the two steps of a name find each other by identity, name and nonce order', async () => {
-  const { s, ids } = await room(preorder, domain, contestedPreorder, contestedDomain, { ...domain, ownerId: OTHER });
+test('the two steps of a name find each other by identity, name and neighbouring nonces', async () => {
+  const late = { ...domain, identityContractNonce: '9', userFeeIncrease: 100 };
+  const { s, ids } = await room(preorder, domain, contestedPreorder, contestedDomain, { ...domain, ownerId: OTHER }, late);
   assert.equal(dpnsPartner(s.proposals, preorder).id, ids[1]);
   assert.equal(dpnsPartner(s.proposals, domain).id, ids[0]);
   assert.equal(dpnsPartner(s.proposals, contestedDomain).id, ids[2]);
+  assert.equal(dpnsPartner(s.proposals, late), null);
   assert.equal(dpnsPartner(s.proposals, { ...preorder, identityContractNonce: '2' }), null);
-  assert.equal(dpnsPartner(s.proposals, { ...domain, identityContractNonce: '1' }), null);
+  assert.equal(dpnsPartner(s.proposals, { ...domain, identityContractNonce: '4' }), null);
   assert.equal(dpnsPartner(s.proposals, { ...preorder, label: 'someone-else-9' }), null);
+  const three = await room(preorder, domain, late);
+  const signed = [...messages, ...three.envelopes];
+  for (const p of ps.slice(0, 2)) signed.push(approve(p.seed, p.keys, ROOM, reduce(signed), three.ids[2]));
+  const withLater = reduce(signed);
+  assert.equal(withLater.proposals[three.ids[2]].status, 'ready');
+  assert.equal(dpnsPartner(withLater.proposals, preorder).id, three.ids[1]);
 });
 
 const HOUR = 3600000;
-const chain = (over = {}) => ({ rules: { ttlMs: HOUR, minimumAgeBlocks: 1 }, available: true, holder: null, preorder: null, now: 1000000, height: 50, balance: 10n ** 12n, fundToJoin: null, contenders: null, ...over });
-const onChain = (left) => ({ id: 'PRE', createdAt: 1000000 - HOUR + left, height: 49, expiresAt: 1000000 + left });
+const chain = (over = {}) => ({ rules: { ttlMs: HOUR }, available: true, holder: null, preorder: null, rivals: [], now: 1000000, height: 50, balance: 10n ** 12n, nonce: 0n, fundToJoin: null, contest: null, ...over });
+const onChain = (left, over = {}) => ({ id: 'PRE', owner: OWNER, createdAt: 1000000 - HOUR + left, height: 49, expiresAt: 1000000 + left, ...over });
+const contest = (over = {}) => ({ contenders: [], locked: false, decided: false, endsAt: null, joinUntil: null, ...over });
+const entry = (id) => ({ id, document: null });
+const funded = (over = {}) => chain({ fundToJoin: 10000000000n, contest: contest(), ...over });
 
 test('the checks against Platform say why a step cannot go ahead', () => {
   assert.deepEqual(dpnsProblems(preorder, chain()), []);
@@ -178,16 +189,39 @@ test('the checks against Platform say why a step cannot go ahead', () => {
   assert.match(dpnsProblems(preorder, chain({ available: false, holder: OWNER }))[0], /is already registered to this identity/);
   assert.match(dpnsProblems(preorder, chain({ available: false }))[0], /given up for good \(tombstoned\)/);
   assert.match(dpnsProblems(preorder, chain({ preorder: onChain(40 * 60000) }))[0], /already holds a preorder of DTI-Rehearsal-20261218\.dash \(PRE\), which expires in 40 minutes; Platform refuses a second one/);
-  assert.deepEqual(dpnsProblems(preorder, chain({ preorder: onChain(40 * 60000) }), { broadcasting: true, documentId: 'PRE' }), []);
-  assert.deepEqual(dpnsProblems(domain, chain({ preorder: onChain(40 * 60000) }), { broadcasting: true }), []);
+  assert.deepEqual(dpnsProblems(preorder, chain({ preorder: onChain(40 * 60000), nonce: 1n }), { broadcasting: true, documentId: 'PRE' }), []);
+  assert.deepEqual(dpnsProblems(domain, chain({ preorder: onChain(40 * 60000), nonce: 1n }), { broadcasting: true }), []);
   assert.match(dpnsProblems(domain, chain({ preorder: onChain(30000) }))[0], /has expired or expires within a minute/);
   assert.match(dpnsProblems(domain, chain({ preorder: onChain(-5000) }), { broadcasting: true })[0], /has expired or expires within a minute/);
   assert.match(dpnsProblems(domain, chain(), { broadcasting: true })[0], /no preorder of .* by this identity is on chain; broadcast step 1 \(the preorder\) first/);
-  assert.match(dpnsProblems(contestedDomain, chain({ fundToJoin: 20000000000n, contenders: [] }))[0], /joining the contest for dti-rehearsal-a\.dash now costs 20000000000 credits, more than the 10000000000 this proposal states/);
-  assert.deepEqual(dpnsProblems(contestedDomain, chain({ fundToJoin: 10000000000n, contenders: [OTHER] })), []);
-  assert.match(dpnsProblems(contestedPreorder, chain({ fundToJoin: 10000000000n, contenders: [OTHER, OWNER] }))[0], /has already entered the contest for dti-rehearsal-a\.dash/);
-  assert.match(dpnsProblems(contestedDomain, chain({ fundToJoin: 10000000000n, contenders: [], balance: 10000000000n }))[0], /holds 10000000000 credits; this step needs about 10200000000/);
   assert.match(dpnsProblems(preorder, chain({ balance: DPNS_FEE_ALLOWANCE - 1n }))[0], /add funds first/);
+  assert.match(dpnsProblems(domain, chain({ nonce: 2n }))[0], /DPNS contract nonce is already 2, so this step \(nonce 2\) can no longer apply; propose the name again/);
+  assert.match(dpnsProblems(preorder, chain({ nonce: 5n }))[0], /can no longer apply/);
+});
+
+test('a name another identity preordered first is refused until that preorder is gone', () => {
+  const theirs = onChain(50 * 60000, { id: 'THEIRS', owner: OTHER, height: 40 });
+  assert.match(dpnsProblems(preorder, chain({ rivals: [theirs] }))[0], new RegExp(`identity ${OTHER} preordered DTI-Rehearsal-20261218\\.dash first \\(preorder THEIRS, block 40\\), and Platform gives a name to its earliest preorder; this registration would be refused until that preorder is used or expires, in about 50 minutes`));
+  assert.match(dpnsProblems(domain, chain({ preorder: onChain(55 * 60000), rivals: [theirs] }))[0], /preordered .* first/);
+  assert.deepEqual(dpnsProblems(domain, chain({ preorder: onChain(55 * 60000), rivals: [{ ...theirs, height: 49 }], nonce: 1n })), []);
+  assert.deepEqual(dpnsProblems(domain, chain({ preorder: onChain(55 * 60000), rivals: [{ ...theirs, height: 60 }], nonce: 1n })), []);
+  assert.deepEqual(dpnsProblems(contestedPreorder, funded({ rivals: [theirs] })), []);
+});
+
+test('a contested name is refused when its contest is locked, closed to new entries, or already entered', () => {
+  const MIN = 60000;
+  const running = (joinLeft) => contest({ contenders: [entry(OTHER)], endsAt: 1000000 + joinLeft + 45 * MIN, joinUntil: 1000000 + joinLeft });
+  assert.deepEqual(dpnsProblems(contestedDomain, funded()), []);
+  assert.deepEqual(dpnsProblems(contestedDomain, funded({ contest: running(30 * MIN) })), []);
+  assert.match(dpnsProblems(contestedDomain, funded({ contest: running(5 * MIN) }))[0], /the contest for dti-rehearsal-a\.dash can no longer be joined: Platform takes new entries only in the first part of a contest, and that ends in 5 minutes/);
+  assert.deepEqual(dpnsProblems(contestedDomain, funded({ contest: running(5 * MIN), preorder: onChain(50 * MIN), nonce: 3n }), { broadcasting: true }), []);
+  assert.match(dpnsProblems(contestedPreorder, funded({ contest: running(-3 * 60 * MIN) }))[0], /can no longer be joined.*ended 3 hours ago/);
+  assert.match(dpnsProblems(contestedPreorder, funded({ contest: contest({ contenders: [entry(OTHER)] }) }))[0], /a contest for dti-rehearsal-a\.dash is running, but Platform did not say when it ends/);
+  assert.match(dpnsProblems(contestedPreorder, funded({ contest: contest({ locked: true }) }))[0], /the contest for dti-rehearsal-a\.dash is locked: masternodes voted that nobody gets the name/);
+  assert.match(dpnsProblems(contestedPreorder, funded({ contest: running(30 * MIN), ...{} , contest: { ...running(30 * MIN), contenders: [entry(OTHER), entry(OWNER)] } }))[0], /has already entered the contest for dti-rehearsal-a\.dash/);
+  assert.match(dpnsProblems(contestedDomain, funded({ fundToJoin: 20000000000n }))[0], /joining the contest for dti-rehearsal-a\.dash now costs 20000000000 credits, more than the 10000000000 this proposal states/);
+  assert.match(dpnsProblems({ ...contestedDomain, contestFund: '30000000000' }, funded())[0], /may pay up to 30000000000 credits \(0\.3 DASH\) into the contest, far more than the 10000000000 joining costs now/);
+  assert.match(dpnsProblems(contestedDomain, funded({ balance: 10000000000n }))[0], /holds 10000000000 credits; this step needs about 10200000000/);
 });
 
 const HASH = 'sys.hash.sha256d';
@@ -197,7 +231,7 @@ const dpnsV3 = () => ({
   documentSchemas: {
     preorder: { ttl: 3600, properties: { ownerNameHash: { type: 'bytes' }, nameHash: { type: 'bytes' } } },
     domain: {
-      indices: [{ name: 'parentNameAndLabel', contested: { fieldMatches: [{ field: 'normalizedLabel', regexPattern: '^[a-zA-Z01-]{3,19}$' }], resolution: 0 } }],
+      indices: [{ name: 'parentNameAndLabel', properties: [{ normalizedParentDomainName: 'asc' }, { normalizedLabel: 'asc' }], contested: { fieldMatches: [{ field: 'normalizedLabel', regexPattern: '^[a-zA-Z01-]{3,19}$' }], resolution: 0 } }],
       creatorRefersTo: { type: 'deletableDocument', documentType: 'preorder', findBy: { $ownerId: '$ownerId', nameHash: { function: HASH, params: NAME } }, where: { $ownerId: '$ownerId' }, constraints: { minimumAgeBlocks: 1, chooseFirst: { among: 'nameHash', validWhen: { ownerNameHash: { function: HASH, params: ['$ownerId', ...NAME] } }, by: ['$createdAtBlockHeight'] } }, consume: true },
     },
   },
@@ -213,11 +247,17 @@ function fakePlatform(world = {}) {
     documents: {
       query: async ({ documentTypeName, where }) => new Map(documentTypeName === 'domain'
         ? (world.domains[where[1][2]] ? [['d', doc({ $ownerId: world.domains[where[1][2]] })]] : [])
-        : world.preorders.filter((p) => p.$ownerId === where[0][2]).map((p) => [p.$id, doc(p)])),
+        : world.preorders.filter((p) => (where[0][0] === '$ownerId' ? p.$ownerId : p.nameHash) === where[0][2]).sort((a, b) => a.$createdAtBlockHeight - b.$createdAtBlockHeight).map((p) => [p.$id, doc(p)])),
       get: async (_contract, type, id) => (type === 'preorder' ? world.preorders.find((p) => p.$id === id) : world.documents?.[id]) ?? undefined,
       contestFundToJoin: async (d) => (isContestedLabel(d.toJSON().label) ? { indexName: 'parentNameAndLabel', credits: world.fund ?? 10000000000n } : undefined),
     },
-    voting: { contestedResourceVoteState: async ({ indexValues }) => ({ contenders: (world.contenders[indexValues[1]] ?? []).map((id) => ({ identityId: { toBase58: () => id } })) }) },
+    voting: {
+      contestedResourceVoteState: async ({ indexValues }) => ({
+        contenders: (world.contenders[indexValues[1]] ?? []).map((c) => ({ identityId: { toBase58: () => c.id }, serializedDocument: c.document })),
+        winner: world.winners?.[indexValues[1]] ? { kind: world.winners[indexValues[1]] } : undefined,
+      }),
+      votePollsByEndDate: async ({ startTimeMs, startTimeIncluded }) => (world.polls ?? []).filter((e) => (startTimeIncluded ? e.end >= startTimeMs : e.end > startTimeMs)).map((e) => ({ timestampMs: e.end, votePolls: [{ toJSON: () => ({ $type: 'contestedDocumentResourceVotePoll', contractId: DPNS_CONTRACT_ID, documentTypeName: 'domain', indexName: 'parentNameAndLabel', indexValues: ['dash', e.label] }) }] })),
+    },
     system: { status: async () => ({ toJSON: () => ({ time: { block: String(world.time) }, chain: { latestBlockHeight: String(world.height) }, version: { protocol: { drive: { current: 15 } } } }) }) },
     identities: { balance: async () => world.balance, contractNonce: async () => world.nonce, nonce: async () => 0n, fetch: async () => ({ revision: 1n, publicKeys: Object.values(keys).map((k) => ({ toJSON: () => ({ id: k.keyId, data: Buffer.from(k.groupPublicKey, 'hex').toString('base64') }) })) }) },
     stateTransitions: {
@@ -226,10 +266,13 @@ function fakePlatform(world = {}) {
         world.sent.push(t.$type);
         world.height += 1;
         world.nonce = BigInt(t.$identityContractNonce);
-        if (t.$type === 'preorder') world.preorders.push({ $id: t.$id, $ownerId: OWNER, nameHash: t.nameHash, $createdAt: world.time, $createdAtBlockHeight: world.height });
+        if (t.$type === 'preorder') world.preorders.push({ $id: t.$id, $ownerId: OWNER, nameHash: t.nameHash, ownerNameHash: t.ownerNameHash, $createdAt: world.time, $createdAtBlockHeight: world.height });
         else {
-          world.preorders = [];
-          if (t.$prefundedVotingBalance) world.contenders[t.normalizedLabel] = [...(world.contenders[t.normalizedLabel] ?? []), OWNER];
+          world.preorders = world.preorders.filter((x) => x.$ownerId !== OWNER);
+          if (t.$prefundedVotingBalance) {
+            world.contenders[t.normalizedLabel] = [...(world.contenders[t.normalizedLabel] ?? []), { id: OWNER, document: Uint8Array.from([3, 3, ...unbase58(t.$id), 9]) }];
+            world.polls = [...(world.polls ?? []), { label: t.normalizedLabel, end: BigInt(world.time + 5400000) }];
+          }
           else { world.domains[t.normalizedLabel] = OWNER; world.documents = { ...world.documents, [t.$id]: { $id: t.$id } }; }
         }
       },
@@ -240,7 +283,15 @@ function fakePlatform(world = {}) {
 }
 
 test('this tool builds names only against the DPNS contract it knows', async () => {
-  assert.deepEqual(await dpnsRules(fakePlatform().sdk), { ttlMs: HOUR, minimumAgeBlocks: 1 });
+  assert.deepEqual(await dpnsRules(fakePlatform().sdk), { ttlMs: HOUR });
+  for (const change of [(r) => { r.constraints.minimumAgeBlocks = 2; }, (r) => { r.consume = false; }, (r) => { r.constraints.chooseFirst.by = ['$createdAt']; }, (r) => { r.type = 'document'; }]) {
+    const other = dpnsV3();
+    change(other.documentSchemas.domain.creatorRefersTo);
+    await assert.rejects(dpnsRules(fakePlatform({ contract: other }).sdk), /does not declare the preorder this tool builds/);
+  }
+  const reordered = dpnsV3();
+  reordered.documentSchemas.domain.indices[0].properties.reverse();
+  await assert.rejects(dpnsRules(fakePlatform({ contract: reordered }).sdk), /does not declare the preorder this tool builds/);
   const salted = dpnsV3();
   delete salted.documentSchemas.domain.creatorRefersTo;
   salted.version = 2;
@@ -338,7 +389,7 @@ test('a contested name says so before anything is proposed, and its domain step 
   signAll(s, ...out.proposals.map((x) => x.id));
   const done = await s.execute(out.proposals[0].id);
   assert.equal(done.next.ok, true);
-  assert.deepEqual(world.contenders.yappr, [OWNER]);
+  assert.deepEqual(world.contenders.yappr.map((c) => c.id), [OWNER]);
   assert.equal(Object.hasOwn(world.domains, 'yappr'), false);
   assert.match((await s.checkName({ label: 'yappr' })).problems[0], /has already entered the contest for yappr\.dash/);
 
@@ -365,4 +416,68 @@ test('a name is refused before proposing when it is invalid, taken, or signed wi
   assert.equal(s.findProposal(resumed.id).p.body.intent.identityContractNonce, '4');
   world.preorders[0].$createdAt = world.time - 55 * 60000;
   await assert.rejects(s.prepare('dpns-name', { label: 'free-name-9', signer: 'high' }), /earlier preorder of free-name-9\.dash \(PRE\) expires in 5 minutes, too soon to collect signatures/);
+});
+
+test('step 1 is not broadcast when step 2 could no longer follow it', async (t) => {
+  const make = () => new Session({ mnemonic: MNEMONICS[0], passphrase: 'TREZOR' });
+  const proposed = async (world, label = 'yappr') => {
+    const s = session(t, make, world);
+    const out = await s.prepare('dpns-name', { label, signer: 'high' });
+    signAll(s, ...out.proposals.map((x) => x.id));
+    return { s, one: out.proposals[0].id, two: out.proposals[1].id };
+  };
+  const poor = {};
+  const a = await proposed(poor);
+  poor.balance = 300000000n;
+  await assert.rejects(a.s.execute(a.one), /not sent: step 2 \(proposal \w{12}\) could not follow the preorder: the identity holds 300000000 credits; this step needs about 10200000000/);
+  assert.deepEqual(poor.sent, []);
+
+  const dearer = {};
+  const b = await proposed(dearer);
+  dearer.fund = 20000000000n;
+  await assert.rejects(b.s.execute(b.one), /not sent: step 2 .* could not follow the preorder: joining the contest for yappr\.dash now costs 20000000000 credits/);
+  assert.deepEqual(dearer.sent, []);
+
+  const closed = {};
+  const c = await proposed(closed);
+  closed.contenders.yappr = [{ id: OTHER, document: null }];
+  closed.polls = [{ label: 'yappr', end: BigInt(closed.time + 20 * 60000) }];
+  await assert.rejects(c.s.execute(c.one), /could not follow the preorder: the contest for yappr\.dash can no longer be joined/);
+  closed.polls = [{ label: 'yappr', end: BigInt(closed.time + 80 * 60000) }];
+  assert.equal((await c.s.execute(c.one)).next.ok, true);
+  assert.deepEqual(closed.contenders.yappr.map((x) => x.id), [OTHER, OWNER]);
+
+  const locked = {};
+  const d = await proposed(locked);
+  locked.winners = { yappr: 'Locked' };
+  await assert.rejects(d.s.execute(d.one), /the contest for yappr\.dash is locked/);
+
+  const spent = {};
+  const e = await proposed(spent, 'free-name-77');
+  spent.nonce = 2n;
+  await assert.rejects(e.s.execute(e.one), /DPNS contract nonce is already 2, so this step \(nonce 2\) can no longer apply/);
+  assert.deepEqual(spent.sent, []);
+
+  const taken = {};
+  const f = await proposed(taken, 'free-name-77');
+  taken.preorders.push({ $id: 'THEIRS', $ownerId: OTHER, nameHash: Buffer.from(preorderHashes(OTHER, 'free-name-77').nameHash).toString('base64'), ownerNameHash: Buffer.from(preorderHashes(OTHER, 'free-name-77').ownerNameHash).toString('base64'), $createdAt: taken.time, $createdAtBlockHeight: taken.height });
+  await assert.rejects(f.s.execute(f.one), new RegExp(`identity ${OTHER} preordered free-name-77\\.dash first`));
+  taken.preorders[0].ownerNameHash = Buffer.from(preorderHashes(OWNER, 'free-name-77').ownerNameHash).toString('base64');
+  assert.equal((await f.s.execute(f.one)).next.ok, true);
+});
+
+test('a contest entry is confirmed by this proposal\'s own document, not by another entry of the same identity', async () => {
+  const { sdk, world } = fakePlatform();
+  world.contenders.yappr = [{ id: OTHER, document: Uint8Array.from([3, 3, ...unbase58(OTHER)]) }, { id: OWNER, document: Uint8Array.from([3, 3, ...unbase58('D81188RyZzF98D38siBzzayepQk6i9Ssf1C8BFr94ABz'), 7]) }];
+  world.polls = [{ label: 'yappr', end: BigInt(world.time + 80 * 60000) }];
+  const found = await contestOf(sdk, 'YAPPR', { network: 'testnet', now: world.time });
+  assert.equal(found.endsAt, world.time + 80 * 60000);
+  assert.equal(found.joinUntil, world.time + 35 * 60000);
+  assert.equal((await contestOf(sdk, 'yappr', { network: 'mainnet', now: world.time })).joinUntil, world.time + 80 * 60000 - 7 * 24 * 3600000);
+  assert.equal(enteredBy(found, OWNER), true);
+  assert.equal(enteredBy(found, OWNER, 'D81188RyZzF98D38siBzzayepQk6i9Ssf1C8BFr94ABz'), true);
+  assert.equal(enteredBy(found, OWNER, 'AcDwaADetx6Q9tShUsdxSAQkrDBJjk2yGMkT1256h7KU'), false);
+  assert.equal(enteredBy(found, '7nVXwBc8CH98WmLBHWbE3QooBhEdw5j6Eqie3MN39fKY'), false);
+  world.winners = { yappr: 'Locked' };
+  assert.equal((await contestOf(sdk, 'yappr', { network: 'testnet', now: world.time })).locked, true);
 });

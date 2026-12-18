@@ -104,7 +104,7 @@ export async function reviewProposal(state, proposalId, { sdk = null, online = f
       try {
         problems.push(...(await chainChecks(sdk, state, intent)));
         if (intent.type === 'dpns-name') {
-          const name = await dpnsChecks(sdk, state, intent);
+          const name = await dpnsChecks(sdk, state, intent, { network: p.body.network });
           problems.push(...name.problems);
           notes.push(...name.notes);
         }
@@ -131,8 +131,8 @@ function partnerNotes(state, intent) {
   return partner ? [`step 1 (the preorder of ${name}) is proposal ${partner.id.slice(0, 12)}, ${STEP_STATUS[partner.status]}`] : [];
 }
 
-export async function dpnsChecks(sdk, state, intent, { broadcasting = false, documentId = null } = {}) {
-  const st = await dpnsState(sdk, await sdkModule(), intent);
+export async function dpnsChecks(sdk, state, intent, { broadcasting = false, documentId = null, network = null } = {}) {
+  const st = await dpnsState(sdk, await sdkModule(), intent, network);
   const problems = dpnsProblems(intent, st, { broadcasting, documentId });
   if (intent.step === 'domain' && !broadcasting && !st.preorder && !dpnsPartner(state.proposals, intent)) {
     problems.push(`no preorder of ${fullName(intent.label)} by this identity is on chain or proposed in this group, and Platform registers a name only after its preorder`);

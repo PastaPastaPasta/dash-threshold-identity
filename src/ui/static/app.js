@@ -662,7 +662,7 @@ const titleOf = (type) => KINDS[type]?.title ?? (type === 'identity-create' ? 'C
 const nameTag = (i) => (i?.type === 'dpns-name' && typeof i.label === 'string' ? `: ${i.label}.dash, step ${i.step === 'preorder' ? 1 : 2} of 2` : '');
 const stepNonce = (p) => big(p.intent?.identityContractNonce) ?? 0n;
 const otherStep = (p) => (p.type !== 'dpns-name' ? null : proposals().filter((q) => q.id !== p.id && q.type === 'dpns-name' && ['collecting', 'ready', 'executed'].includes(q.status) && q.intent?.ownerId === p.intent?.ownerId && q.intent?.label === p.intent?.label && q.intent?.step !== p.intent?.step
-  && (p.intent?.step === 'preorder' ? stepNonce(q) > stepNonce(p) : stepNonce(q) < stepNonce(p))).sort((a, b) => ['executed', 'ready', 'collecting'].indexOf(a.status) - ['executed', 'ready', 'collecting'].indexOf(b.status)).at(0) ?? null);
+  && stepNonce(q) === stepNonce(p) + (p.intent?.step === 'preorder' ? 1n : -1n)).sort((a, b) => ['executed', 'ready', 'collecting'].indexOf(a.status) - ['executed', 'ready', 'collecting'].indexOf(b.status)).at(0) ?? null);
 function heldBack(p) {
   if (p.type !== 'dpns-name') return '';
   const other = otherStep(p);
@@ -670,7 +670,8 @@ function heldBack(p) {
     if (!other) return 'There is no step 2 for this name in the group. A preorder alone registers nothing, so it is not broadcast; propose the name again.';
     return other.status === 'collecting' ? 'Step 2 still needs signatures. The preorder expires an hour after it lands, so it is broadcast only once step 2 is signed and can follow it.' : '';
   }
-  return other && other.status !== 'executed' ? 'Broadcast step 1. It sends this step after it, one block later.' : '';
+  if (!other || other.status === 'executed') return '';
+  return other.status === 'collecting' ? 'Step 1 (the preorder) still needs signatures. Once both steps are signed, broadcasting step 1 sends this step after it.' : 'Broadcast step 1. It sends this step after it.';
 }
 const refused = (p) => p.broadcasts.some((b) => !b.ok);
 const unconfirmed = (p) => p.broadcasts.filter((b) => !b.ok).at(-1)?.unknown === true;
@@ -1018,7 +1019,7 @@ document.addEventListener('submit', async (e) => {
         return;
       }
       if (kind === 'identity-update') Object.assign(args, { addKeys: f.addKeys.split(',').map((x) => x.trim()).filter(Boolean).map((x) => { const [cid, slot] = x.split('/'); return { cid, slot }; }), disableKeyIds: f.disableKeyIds.split(',').map((x) => x.trim()).filter(Boolean).map(Number) });
-      act('Propose', () => api('POST', '/api/propose', { kind, args }), { pending: kind === 'dpns-name' ? 'Checking the name on Platform and proposing it…' : undefined, done: kind === 'dpns-name' ? 'Proposed. Sign both steps; broadcasting step 1 sends step 2 after it.' : 'Proposed. The others see it now.' }).then((out) => { if (out) { view = 'proposals'; nameCheck = null; } });
+      act('Propose', () => api('POST', '/api/propose', { kind, args }), { pending: kind === 'dpns-name' ? 'Checking the name on Platform and proposing it…' : undefined, done: kind === 'dpns-name' ? 'Proposed. Sign every step of the name; see the proposals.' : 'Proposed. The others see it now.' }).then((out) => { if (out) { view = 'proposals'; nameCheck = null; } });
       break;
     }
     case 'topup': {
@@ -1146,7 +1147,7 @@ document.addEventListener('click', (e) => {
       const expect = expectOf(p?.intent);
       showDialog(`<header class="dlg__head"><h2 class="dlg__title">${p?.intent?.type === 'identity-create' ? 'Create the identity on Mainnet' : 'Send on Mainnet'}</h2></header>
         ${facts(p?.intent, { full: true })}
-        ${mainnetGate(typeof p?.intent?.amount === 'string' ? `This sends ${esc(expect)} DASH to <code>${esc(p.intent.recipientId ?? p.intent.outputAddress ?? '')}</code>.` : p?.intent?.type === 'identity-create' ? 'This creates the group\'s identity on Mainnet and uses up your asset lock.' : p?.intent?.step === 'preorder' ? `This broadcasts the preorder of <strong>${esc(p.intent.label)}.dash</strong> on Mainnet, and then step 2 if it is signed.` : 'This broadcasts the signed change on Mainnet.', expect)}
+        ${mainnetGate(typeof p?.intent?.amount === 'string' ? `This sends ${esc(expect)} DASH to <code>${esc(p.intent.recipientId ?? p.intent.outputAddress ?? '')}</code>.` : p?.intent?.type === 'identity-create' ? 'This creates the group\'s identity on Mainnet and uses up your asset lock.' : p?.intent?.step === 'preorder' ? `This broadcasts the preorder of <strong>${esc(p.intent.label)}.dash</strong> on Mainnet, and then step 2${otherStep(p)?.intent?.contestFund !== undefined ? `, which enters the contest for the name and pays up to ${esc(dashOfCredits(otherStep(p).intent.contestFund))} DASH into it` : ', which registers the name'}.` : 'This broadcasts the signed change on Mainnet.', expect)}
         <div class="dh-actions dh-actions--end dlg__foot"><button class="dh-btn" data-action="close">Not now</button><button class="dh-btn dh-btn--destructive" data-action="execute-confirmed" data-network="${esc(p?.network ?? '')}" data-id="${esc(b.dataset.id)}" data-expect="${esc(expect)}">Send on Mainnet</button></div>`);
       break;
     }
