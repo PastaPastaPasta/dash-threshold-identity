@@ -1,6 +1,7 @@
 import { buildTransition, decodeTransition, describeIntent, requirementsFor, expectedLevels, assembleSigned, validateIntent, keysAdded, contractGroupLines, contractGroupId } from './platform/transitions.mjs';
 import { planProblems } from './plan.mjs';
-import { retry, errorText } from './platform/sdk.mjs';
+import { retry, errorText, sdkModule } from './platform/sdk.mjs';
+import { dpnsState, dpnsProblems, dpnsNotes, dpnsPartner, fullName } from './platform/dpns.mjs';
 import { canonical, assert, getOwn, base64ToHex, sha256hex, unhex, isHex } from './util.mjs';
 import { requirementKey } from './state.mjs';
 import { participantIndex } from './ceremony.mjs';
@@ -46,10 +47,11 @@ export async function reviewProposal(state, proposalId, { sdk = null, online = f
   try {
     validateIntent(intent);
   } catch (e) {
-    return { ok: false, problems: [`malformed intent: ${e.message}`], warnings: [], attention: [], contractGroups: [], summary: [`malformed ${String(intent?.type)} proposal`], decoded: null, status: p.status };
+    return { ok: false, problems: [`malformed intent: ${e.message}`], warnings: [], notes: [], attention: [], contractGroups: [], summary: [`malformed ${String(intent?.type)} proposal`], decoded: null, status: p.status };
   }
   const problems = [];
   const warnings = [];
+  const notes = intent.type === 'dpns-name' ? partnerNotes(state, intent) : [];
   let rebuilt;
   try {
     rebuilt = await buildTransition(intent);
@@ -101,6 +103,11 @@ export async function reviewProposal(state, proposalId, { sdk = null, online = f
     else {
       try {
         problems.push(...(await chainChecks(sdk, state, intent)));
+        if (intent.type === 'dpns-name') {
+          const name = await dpnsChecks(sdk, state, intent, { network: p.body.network });
+          problems.push(...name.problems);
+          notes.push(...name.notes);
+        }
       } catch (e) {
         problems.push(`could not check against Platform: ${errorText(e)}`);
       }
@@ -108,7 +115,29 @@ export async function reviewProposal(state, proposalId, { sdk = null, online = f
   } else {
     warnings.push('not checked against live Platform state (offline review)');
   }
-  return { ok: problems.length === 0, problems, warnings, attention: attentionFor(state, intent, me), contractGroups: contractGroupLines(intent), signableSha256: isHex(p.body.signable) ? sha256hex(unhex(p.body.signable)) : null, summary: describeIntent(intent), decoded, status: p.status };
+  return { ok: problems.length === 0, problems, warnings, notes, attention: attentionFor(state, intent, me), contractGroups: contractGroupLines(intent), signableSha256: isHex(p.body.signable) ? sha256hex(unhex(p.body.signable)) : null, summary: describeIntent(intent), decoded, status: p.status };
+}
+
+const STEP_STATUS = { executed: 'already broadcast', ready: 'signed and ready to broadcast', collecting: 'still collecting signatures' };
+
+function partnerNotes(state, intent) {
+  const partner = dpnsPartner(state.proposals, intent);
+  const name = fullName(intent.label);
+  if (intent.step === 'preorder') {
+    return [partner
+      ? `step 2 (the domain, which registers ${name}) is proposal ${partner.id.slice(0, 12)}, ${STEP_STATUS[partner.status]}${partner.status === 'executed' ? '' : '; sign both, and the preorder is broadcast only once step 2 is ready to follow it'}`
+      : `this group has no proposal for step 2 (the domain) of ${name}; a preorder alone registers nothing, and it is not broadcast until step 2 is signed`];
+  }
+  return partner ? [`step 1 (the preorder of ${name}) is proposal ${partner.id.slice(0, 12)}, ${STEP_STATUS[partner.status]}`] : [];
+}
+
+export async function dpnsChecks(sdk, state, intent, { broadcasting = false, documentId = null, network = null } = {}) {
+  const st = await dpnsState(sdk, await sdkModule(), intent, network);
+  const problems = dpnsProblems(intent, st, { broadcasting, documentId });
+  if (intent.step === 'domain' && !broadcasting && !st.preorder && !dpnsPartner(state.proposals, intent)) {
+    problems.push(`no preorder of ${fullName(intent.label)} by this identity is on chain or proposed in this group, and Platform registers a name only after its preorder`);
+  }
+  return { problems, notes: dpnsNotes(intent, st), st };
 }
 
 export async function contractGroupChecks(sdk, intent) {
@@ -149,7 +178,7 @@ async function chainChecks(sdk, state, intent) {
     for (const id of intent.disableKeyIds) if (!keys.some((k) => k.id === id)) problems.push(`cannot disable key ${id}: no such key`);
     for (const k of intent.addKeys) if (keys.some((x) => x.id === k.keyId)) problems.push(`key id ${k.keyId} already exists`);
   }
-  if (['contract-update', 'document'].includes(intent.type)) {
+  if (['contract-update', 'document', 'dpns-name'].includes(intent.type)) {
     const current = (await retry(() => sdk.identities.contractNonce(identityId, intent.contractId))) ?? 0n;
     if (BigInt(intent.identityContractNonce) <= current) problems.push(`identity-contract nonce is ${current}; proposal uses ${intent.identityContractNonce}`);
   }

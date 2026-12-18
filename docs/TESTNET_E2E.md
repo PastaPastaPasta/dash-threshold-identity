@@ -139,3 +139,32 @@ Yappr's `register-app-connect-contracts.mjs --plan --export-proposals` wrote the
 | 8 | `passkeyVault` | `9AHV5hjiipcpPn2A2hXFQKZmsnqTPxzLuDTMix9apBCV` | `1cb6be5e…31b6` |
 
 Every contract id, the group id and every signable SHA-256 equalled the plan's `expected`. Proved reads at height 810597: the group is owned by the identity with no admins, each of the six contracts is owned by the identity and is a whole-contract member of the group, the group's member list holds all six, and the identity nonce is 8. The six creates cost 160.97e9 credits (Yappr's estimate: 162.49e9).
+
+## Usernames (2026-12-18)
+
+Network: Dash testnet, protocol 15, DPNS contract v3. Client: `@dashevo/evo-sdk` 5.1.0, CLI. The same 2-of-3 rehearsal group and identity `2oYXBQz2JeWWzfWz8W4m8DjnEoBcfS3jR6znqtZSMe8e` as above, signing with the HIGH key (2). Each name was proposed with one `dti propose dpns-name --label NAME`, both steps were approved by two members, and one `dti execute` of step 1 was meant to send both.
+
+| Name | Step | DPNS nonce | Document | Transition hash |
+|---|---|---|---|---|
+| `DTI-Rehearsal-20261218.dash` (stored `dt1-rehearsa1-20261218.dash`, not contested) | preorder | 1 | `8qgZHNGjUY4oygNciofJKhQLX6f8jqPU8ptxELYubLfo` | `93c55a91…9fb0` |
+| | domain | 2 | `5svMvFE2EpbHSV7QqZxtTnwDED5urhPwzwvTqcxmkNF4` | `d1e0b9e4…ef7b` |
+| `dti-rehearsal-a.dash` (stored `dt1-rehearsa1-a.dash`, contested) | preorder | 3 | `AcDwaADetx6Q9tShUsdxSAQkrDBJjk2yGMkT1256h7KU` | `dc38f64f…5ea0` |
+| | domain, fund 10,000,000,000 credits | 4 | `D81188RyZzF98D38siBzzayepQk6i9Ssf1C8BFr94ABz` | `f85eaaea…b99e` |
+| `DTI-Final-20261218.dash` (stored `dt1-f1na1-20261218.dash`, not contested), with the merged build | preorder | 5 | `GaRJuAi9UJZ86pmj2XeRa27ZbdiTh6NaZVxfrn5XPfY1` | `6a2152cf…3243` |
+| | domain | 6 | `2NhCpe7AZ1rWjLaTzHTyhQ2Lk17iuUFRYPmqg9CBHwbQ` | `93527c42…f2b8` |
+
+Proved reads:
+
+- `DTI-Rehearsal-20261218.dash`: the `domain` document, read by id with a proof at height 810890, has `$ownerId` and `records.identity` equal to the identity, `label` as typed and `normalizedLabel` `dt1-rehearsa1-20261218`. The name resolves to the identity in either spelling, the identity's proved name list holds it, and the preorder is gone (the domain create used it up).
+- `DTI-Final-20261218.dash`: one `dti execute` of step 1 sent both steps in 20 seconds. The `domain` document, read by id with a proof at height 810972, has `$ownerId` and `records.identity` equal to the identity, and the identity's proved name list holds both names.
+- `dti-rehearsal-a.dash`: the proved vote state of the contest on `parentNameAndLabel` `["dash", "dt1-rehearsa1-a"]` at height 810954 lists the identity as the only contender, with no winner yet. The name does not resolve, and no `domain` document exists until the vote ends. The identity's balance fell by 10,094,034,790 credits for the two steps: the 0.1 DASH fund and about 94 million credits of fees.
+
+A later `--check` of `dti-rehearsal-a` reported the running contest as Platform keeps it: one contender, the vote ending in 56 minutes and new entries taken for another 11.
+
+Refusals seen on the way, each before anything was sent: `yappr` (already registered to another identity), `bad--name` (not a valid name), `--signer transfer` (not a CRITICAL or HIGH authentication key), executing step 1 while step 2 lacked signatures, executing step 2 with no preorder on chain, and proposing `dti-rehearsal-a` again after entering its contest.
+
+What went wrong and was fixed:
+
+- The first preorder's broadcast ran into a result wait that timed out (testnet took 11 minutes to produce the next block), and it was recorded as failed although it landed. That led to the settle-by-proved-read change in `execute`; executing step 1 again then reported the preorder as already on chain and sent step 2.
+- The lookup of the identity's own preorder used a hex string for the `nameHash` filter, which the SDK accepts and matches nothing with. It now lists the identity's preorders and compares the hash itself.
+- Step 2 of the contested name was first held back for "one more block", which a quiet chain only produces when a transaction arrives. The domain create is itself that transaction, so the wait is gone.

@@ -30,6 +30,7 @@ export function attach(session) {
     'GET /api/topup-lock': pinned('GET /api/topup-lock', { network: session.network }),
     'GET /api/identity': base['GET /api/identity'],
     'POST /api/propose': base['POST /api/propose'],
+    'GET /api/name': base['GET /api/name'],
     'GET /api/review': base['GET /api/review'],
     'POST /api/approve': base['POST /api/approve'],
     'POST /api/reject': base['POST /api/reject'],
