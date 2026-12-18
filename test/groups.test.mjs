@@ -10,6 +10,7 @@ import { readPlan, planProblems } from '../src/plan.mjs';
 import { base58, unbase58 } from '../src/util.mjs';
 import { sdkModule } from '../src/platform/sdk.mjs';
 import { Session } from '../src/app.mjs';
+import { NetworkSession } from '../web/src/session.mjs';
 
 const ps = people(3);
 const ROOM = 'group-room';
@@ -60,8 +61,14 @@ test('a create carries the group it registers and the groups it joins, and decod
   assert.deepEqual((await decodeTransition(parts.unsigned)).json.contractGroupMemberships, [{ contractGroupId: OTHER_GROUP, member: { documentType: 'note' } }]);
 });
 
-test('a create without groups builds the same bytes as before', async () => {
-  assert.equal((await buildTransition(plain)).unsigned, (await buildTransition(JSON.parse(JSON.stringify(plain)))).unsigned);
+test('a create without groups builds the same bytes as before this change', async () => {
+  const sha = (h) => createHash('sha256').update(h).digest('hex');
+  for (const protocolVersion of [14, 15]) {
+    const built = await buildTransition({ ...plain, protocolVersion });
+    assert.equal(sha(built.unsigned), '9e63e456bc425610a96a7ae97bda2f21c0afd46642c172f0b14877113048ad37');
+    assert.equal(sha(built.signable), 'c43f22f61799da7407a9e7de2715b909f0d456ef56b2ee26ec530a7d3b489367');
+    assert.deepEqual(built.derived, { contractId: '29YoB7pd9iRbh8e1fXEGP9DEJce4Shvpi3Y8gBJof343' });
+  }
   const d = await decodeTransition((await buildTransition(plain)).unsigned);
   assert.deepEqual(d.json.contractGroupMemberships ?? [], []);
   assert.equal(d.json.contractGroup ?? undefined, undefined);
@@ -157,6 +164,9 @@ test('a contract plan must be well formed and pin a group id exactly when it reg
     [{ ...plan, extra: 1 }, /unexpected field "extra"/],
     [{ ...plan, type: 'contract-update' }, /must be "contract-create"/],
     [{ ...plan, identityNonce: '0' }, /positive integer/],
+    [{ ...plan, ownerId: '1111111111111111111111111111111111111111111' }, /bad ownerId/],
+    [{ ...plan, protocolVersion: '15' }, /protocolVersion must be/],
+    [{ ...plan, contract: { config: {} } }, /documentSchemas/],
     [{ ...plan, expected: noGroupId }, /must pin expected.groupId/],
     [{ ...(await planFor(member)), expected: { ...(await planFor(member)).expected, groupId: GROUP } }, /only goes with a contractGroup/],
     [{ ...plan, expected: { ...plan.expected, signableSha256: 'ABC' } }, /64 lowercase hex/],
@@ -165,7 +175,9 @@ test('a contract plan must be well formed and pin a group id exactly when it reg
 });
 
 test('a proposal is checked against a contract plan field by field', async () => {
-  const plan = readPlan(await planFor(anchor));
+  const plan = readPlan({ ...(await planFor(anchor)), name: 'app', source: { file: 'contracts/yappr-app-contract.json', sha256: 'ab'.repeat(32) } });
+  assert.throws(() => readPlan({ ...plan, source: { file: 'x.json' } }), /missing field "sha256"/);
+  assert.throws(() => readPlan({ ...plan, name: 'a\u202eb' }), /name must be/);
   const body = await makeProposalBody('testnet', anchor);
   assert.deepEqual(planProblems(plan, body), []);
   const lies = [
@@ -219,3 +231,23 @@ test('without a plan, a create can register a group and join it as "new"', async
   const none = await planSession().prepare('contract-create', { contract, contractGroupMemberships: [], signer: 'critical' });
   assert.equal(Object.hasOwn(none.intent, 'contractGroupMemberships'), false);
 });
+
+for (const [label, make] of [['the CLI session', () => new Session({ mnemonic: MNEMONICS[0], passphrase: 'TREZOR' })], ['the hosted page', () => new NetworkSession({ mnemonic: MNEMONICS[0], passphrase: 'TREZOR', relay: 'http://127.0.0.1:1', network: 'testnet' })]]) {
+  test(`${label} checks a contract plan before it posts the proposal`, async () => {
+    const s = make();
+    const posted = [];
+    Object.assign(s, {
+      data: { room: 't_0123456789abcdef0123456789abcdef' },
+      sync: async () => {},
+      identity: () => ({ identityId: OWNER, network: 'testnet', keys: Object.fromEntries(Object.values(keys).map((k) => [k.keyId, { keyId: k.keyId, cid, slot: k.slot, securityLevel: k.securityLevel }])) }),
+      chainContext: async () => ({ sdk: groupSdk({}), nonce: 2n, revision: 1n, protocolVersion: 15 }),
+      post: async (envelopes) => { posted.push(...envelopes); return envelopes; },
+    });
+    const plan = await planFor(anchor);
+    await assert.rejects(s.prepare('contract-create', { plan: { ...plan, expected: { ...plan.expected, contractId: OTHER_GROUP } }, signer: 'critical' }), /does not match the contract plan/);
+    assert.equal(posted.length, 0);
+    const out = await s.prepare('contract-create', { plan, signer: 'critical' });
+    assert.equal(posted.length, 1);
+    assert.equal(out.derived.groupId, GROUP);
+  });
+}

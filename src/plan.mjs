@@ -1,9 +1,9 @@
 import { contractGroupId, validateIntent } from './platform/transitions.mjs';
-import { assert, canonical, sha256hex, unhex, isHex } from './util.mjs';
+import { assert, canonical, sha256hex, unhex, isHex, unbase58 } from './util.mjs';
 
 const isObj = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
 const REQUIRED = ['type', 'network', 'ownerId', 'identityNonce', 'protocolVersion', 'contract', 'expected'];
-const OPTIONAL = ['contractGroup', 'contractGroupMemberships'];
+const OPTIONAL = ['contractGroup', 'contractGroupMemberships', 'name', 'source'];
 const ID = /^[1-9A-HJ-NP-Za-km-z]{42,44}$/;
 
 function fields(obj, required, optional, what) {
@@ -17,8 +17,16 @@ export function readPlan(plan) {
   fields(plan, REQUIRED, OPTIONAL, 'contract plan');
   assert(plan.type === 'contract-create', `contract plan: type must be "contract-create", not ${JSON.stringify(plan.type)}`);
   assert(typeof plan.network === 'string' && plan.network.length > 0, 'contract plan: bad network');
+  assert(typeof plan.ownerId === 'string' && ID.test(plan.ownerId) && unbase58(plan.ownerId).length === 32, 'contract plan: bad ownerId');
+  assert(Number.isSafeInteger(plan.protocolVersion) && plan.protocolVersion > 0, 'contract plan: protocolVersion must be a positive integer');
+  assert(isObj(plan.contract) && isObj(plan.contract.documentSchemas), 'contract plan: contract must be an object with documentSchemas');
   const nonce = typeof plan.identityNonce === 'number' && Number.isSafeInteger(plan.identityNonce) ? String(plan.identityNonce) : plan.identityNonce;
   assert(typeof nonce === 'string' && /^[1-9][0-9]{0,19}$/.test(nonce), 'contract plan: identityNonce must be a positive integer');
+  if (plan.name !== undefined) assert(typeof plan.name === 'string' && /^[\w .:/-]{1,64}$/.test(plan.name), 'contract plan: name must be up to 64 letters, digits, spaces or . : / - _');
+  if (plan.source !== undefined) {
+    fields(plan.source, ['file', 'sha256'], [], 'contract plan source');
+    assert(typeof plan.source.file === 'string' && /^[\w .:/-]{1,200}$/.test(plan.source.file) && isHex(plan.source.sha256, 32), 'contract plan: source must be {"file": NAME, "sha256": HEX}');
+  }
   fields(plan.expected, ['contractId'], ['groupId', 'signableSha256'], 'contract plan expected');
   const e = plan.expected;
   assert(typeof e.contractId === 'string' && ID.test(e.contractId), 'contract plan: bad expected.contractId');
@@ -68,4 +76,9 @@ export function planProblems(plan, body) {
     if (got !== e.signableSha256) problems.push(`the bytes to sign hash to ${got}, the plan expects ${e.signableSha256}`);
   }
   return problems;
+}
+
+export function planNote(plan) {
+  const label = plan.name ? `contract plan "${plan.name}"` : 'contract plan';
+  return plan.source ? `${label} from ${plan.source.file} (sha256 ${plan.source.sha256.slice(0, 16)}…)` : label;
 }

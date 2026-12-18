@@ -7,7 +7,7 @@ import { envelopeId } from './envelope.mjs';
 import { sync as relaySync, push } from './relay/client.mjs';
 import { connect, retry, errorText } from './platform/sdk.mjs';
 import { makeProposalBody, reviewProposal, signedTransition, contractGroupChecks } from './proposals.mjs';
-import { readPlan, planIntent, planProblems } from './plan.mjs';
+import { readPlan, planIntent, planProblems, planNote } from './plan.mjs';
 import { describeIntent, contractGroupId } from './platform/transitions.mjs';
 import * as core from './platform/core.mjs';
 import { network as networkOf, roomNetwork, roomPrefix } from './networks.mjs';
@@ -566,7 +566,7 @@ export class Session {
       default:
         throw new Error(`unknown proposal kind ${kind}`);
     }
-    return this.propose(network, intent, args.note ?? '', (body) => {
+    return this.propose(network, intent, args.note || (plan ? planNote(plan) : ''), (body) => {
       const problems = plan ? planProblems(plan, body) : [];
       assert(!problems.length, `refusing to propose: the result does not match the contract plan: ${problems.join('; ')}`);
     });

@@ -726,8 +726,8 @@ function newProposal(id) {
       + `<details class="dh-disclosure" id="d-groups"><summary><span>Contract groups <span class="dh-field__optional">optional</span></span></summary>
         <p class="dh-field__help">A contract can join groups only when it is created. A plan file carries its own groups; leave these empty with one.</p>
         <label class="dh-check"><input type="checkbox" name="registerGroup"> Register a new contract group. The identity becomes its only owner, with no admins.</label>
-        ${field('groupName', 'Group name', 'Up to 64 characters.', 'autocomplete="off" maxlength="64"')}
-        ${field('groupDescription', 'Group description', 'Up to 256 characters.', 'autocomplete="off" maxlength="256"')}
+        ${field('groupName', 'Group name', 'Up to 64 characters.', 'autocomplete="off"')}
+        ${field('groupDescription', 'Group description', 'Up to 256 characters.', 'autocomplete="off"')}
         <label class="dh-check"><input type="checkbox" name="joinNew" checked> The contract joins the new group</label>
         ${field('joinGroups', 'Existing groups to join', 'Group ids, comma separated. The whole contract joins each. The identity must own the group or be one of its admins.', 'autocomplete="off" spellcheck="false"', true)}
       </details>`,

@@ -111,7 +111,8 @@ A proposal carries the **intent** (a small JSON description), the unsigned trans
    - the purpose and security level the transition needs;
    - on Platform, that the signing key is the identity's, enabled and equal to the group key, and that nonces and revisions are current. If Platform cannot be reached, review fails unless the signer explicitly chose an offline review.
 4. Lists every key the transition puts under a group's control (identity create, adding keys) with that ceremony's label, threshold and members. It flags a key if the signer is not a member of that ceremony, or if its roster differs from the group making the change. The signer must explicitly acknowledge this list (`--accept-new-keys`, or the UI's review dialog). This blocks a member from slipping in a key held by a group they control.
-5. Only then publishes its share.
+5. Lists every contract group a contract create registers (its derived id, name and description, and that the identity becomes its sole owner with no admins) and every group the contract joins. On Platform it checks that a registered group does not exist yet and that every joined group exists and has the identity as owner or admin. The signer must explicitly acknowledge this list (`--accept-contract-groups`, or the UI's review dialog). A signer holding the contract plan the registration was made from can also require the proposal to match it field for field, including the contract id, group id and SHA-256 of the signable bytes (`--plan FILE`).
+6. Only then publishes its share.
 
 Requirements are per ceremony and slot, so one proposal can need shares from several ceremonies. For example, a rotation needs the old MASTER plus proofs of possession for each new key. Anyone can combine and broadcast; for identity creation that is the funder, who also signs the asset-lock proof. Executors confirm the outcome with proved reads, not only the broadcast reply.
 
