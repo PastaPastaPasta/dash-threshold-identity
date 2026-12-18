@@ -231,7 +231,7 @@ const dpnsV3 = () => ({
   documentSchemas: {
     preorder: { ttl: 3600, properties: { ownerNameHash: { type: 'bytes' }, nameHash: { type: 'bytes' } } },
     domain: {
-      indices: [{ name: 'parentNameAndLabel', properties: [{ normalizedParentDomainName: 'asc' }, { normalizedLabel: 'asc' }], contested: { fieldMatches: [{ field: 'normalizedLabel', regexPattern: '^[a-zA-Z01-]{3,19}$' }], resolution: 0 } }],
+      indices: [{ name: 'parentNameAndLabel', properties: [{ normalizedParentDomainName: 'asc' }, { normalizedLabel: 'asc' }], contested: { fieldMatches: [{ field: 'normalizedLabel', regexPattern: '^[a-zA-Z01-]{3,19}$' }], resolution: 0, description: 'masternode vote' } }],
       creatorRefersTo: { type: 'deletableDocument', documentType: 'preorder', findBy: { $ownerId: '$ownerId', nameHash: { function: HASH, params: NAME } }, where: { $ownerId: '$ownerId' }, constraints: { minimumAgeBlocks: 1, chooseFirst: { among: 'nameHash', validWhen: { ownerNameHash: { function: HASH, params: ['$ownerId', ...NAME] } }, by: ['$createdAtBlockHeight'] } }, consume: true },
     },
   },
@@ -239,7 +239,7 @@ const dpnsV3 = () => ({
 
 // A Platform holding the DPNS v3 contract; the test edits `world` to move it along.
 function fakePlatform(world = {}) {
-  Object.assign(world, { contract: dpnsV3(), domains: {}, preorders: [], contenders: {}, nonce: 0n, balance: 10n ** 12n, time: 1797632000000, height: 810000, sent: [], ...world });
+  Object.assign(world, { contract: dpnsV3(), domains: {}, preorders: [], contenders: {}, nonce: 0n, balance: 10n ** 12n, time: Date.now(), height: 810000, sent: [], ...world });
   const doc = (json) => ({ toJSON: () => json });
   const sdk = {
     contracts: { fetch: async () => ({ toJSON: () => world.contract }) },
@@ -289,6 +289,9 @@ test('this tool builds names only against the DPNS contract it knows', async () 
     change(other.documentSchemas.domain.creatorRefersTo);
     await assert.rejects(dpnsRules(fakePlatform({ contract: other }).sdk), /does not declare the preorder this tool builds/);
   }
+  const unlocked = dpnsV3();
+  unlocked.documentSchemas.domain.indices[0].contested.resolution = 1;
+  await assert.rejects(dpnsRules(fakePlatform({ contract: unlocked }).sdk), /does not declare the preorder this tool builds/);
   const reordered = dpnsV3();
   reordered.documentSchemas.domain.indices[0].properties.reverse();
   await assert.rejects(dpnsRules(fakePlatform({ contract: reordered }).sdk), /does not declare the preorder this tool builds/);
@@ -478,6 +481,9 @@ test('a contest entry is confirmed by this proposal\'s own document, not by anot
   assert.equal(enteredBy(found, OWNER, 'D81188RyZzF98D38siBzzayepQk6i9Ssf1C8BFr94ABz'), true);
   assert.equal(enteredBy(found, OWNER, 'AcDwaADetx6Q9tShUsdxSAQkrDBJjk2yGMkT1256h7KU'), false);
   assert.equal(enteredBy(found, '7nVXwBc8CH98WmLBHWbE3QooBhEdw5j6Eqie3MN39fKY'), false);
+  assert.equal((await contestOf(sdk, 'yappr', { network: null, now: world.time })).joinUntil, world.time + 80 * 60000 - 7 * 24 * 3600000);
+  world.winners = { yappr: 'WonByIdentity' };
+  assert.deepEqual((({ locked, decided, joinUntil }) => ({ locked, decided, joinUntil }))(await contestOf(sdk, 'yappr', { network: 'testnet', now: world.time })), { locked: false, decided: true, joinUntil: null });
   world.winners = { yappr: 'Locked' };
   assert.equal((await contestOf(sdk, 'yappr', { network: 'testnet', now: world.time })).locked, true);
 });

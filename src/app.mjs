@@ -650,7 +650,7 @@ export class Session {
     assert(!report.problems.length, report.problems.join('; '));
     const owner = id.identityId;
     const label = bareLabel(args.label);
-    const cnonce = (await retry(() => ctx.sdk.identities.contractNonce(owner, DPNS_CONTRACT_ID))) ?? 0n;
+    const cnonce = masked((await retry(() => ctx.sdk.identities.contractNonce(owner, DPNS_CONTRACT_ID))) ?? 0n);
     const proposals = [];
     for (const [i, step] of report.steps.entries()) {
       const nonce = String(cnonce + 1n + BigInt(i));

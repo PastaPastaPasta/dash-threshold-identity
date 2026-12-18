@@ -74,7 +74,7 @@ export async function dpnsRules(sdk) {
   const contested = dom?.indices?.find((i) => i.name === CONTESTED_INDEX);
   const ok = pre?.properties?.nameHash && pre.properties.ownerNameHash && sameJson(dom?.creatorRefersTo, REFERS_TO)
     && sameJson(contested?.properties, [{ normalizedParentDomainName: 'asc' }, { normalizedLabel: 'asc' }])
-    && sameJson(contested?.contested?.fieldMatches, [{ field: 'normalizedLabel', regexPattern: CONTESTED_PATTERN }])
+    && sameJson(contested?.contested?.fieldMatches, [{ field: 'normalizedLabel', regexPattern: CONTESTED_PATTERN }]) && contested.contested.resolution === 0
     && Number.isSafeInteger(pre.ttl) && pre.ttl > 0;
   assert(ok, `this network's DPNS contract (version ${json.version}) does not declare the preorder this tool builds (DPNS v3, protocol 15); registering a name here needs a newer dti`);
   return { ttlMs: pre.ttl * 1000 };
@@ -90,17 +90,20 @@ export async function contestOf(sdk, label, { network, now }) {
   const state = await sdk.voting.contestedResourceVoteState({ dataContractId: DPNS_CONTRACT_ID, documentTypeName: 'domain', indexName: CONTESTED_INDEX, indexValues: values, resultType: 'documents', includeLockedAndAbstaining: true });
   const contenders = state.contenders.map((c) => ({ id: c.identityId?.toBase58(), document: c.serializedDocument ?? null })).filter((c) => c.id);
   const kind = state.winner?.kind ?? null;
-  const contest = { contenders, locked: kind === 'Locked', decided: kind !== null && kind !== 'NoPreviousWinner', endsAt: null, joinUntil: null };
+  const contest = { contenders, locked: kind === 'Locked', decided: kind === 'WonByIdentity' || kind === 'Locked', endsAt: null, joinUntil: null };
   if (!contenders.length || contest.decided || contest.locked || now === null) return contest;
-  const window = network === 'mainnet' ? CONTEST.mainnet : CONTEST.other;
-  let from = BigInt(now);
-  for (let page = 0; page < 20 && contest.endsAt === null; page++) {
-    const entries = await sdk.voting.votePollsByEndDate({ startTimeMs: from, startTimeIncluded: page === 0, endTimeMs: BigInt(now + window.voteMs), limit: 100 });
-    if (!entries.length) break;
+  // An unnamed network gets Mainnet's window, the one that refuses more.
+  const window = network && network !== 'mainnet' ? CONTEST.other : CONTEST.mainnet;
+  const PAGE = 100;
+  let from = BigInt(now) - 600000n;
+  for (let page = 0; page < 50 && contest.endsAt === null; page++) {
+    const entries = await sdk.voting.votePollsByEndDate({ startTimeMs: from, startTimeIncluded: true, endTimeMs: BigInt(now + CONTEST.mainnet.voteMs), limit: PAGE });
     for (const entry of entries) {
       if (entry.votePolls.some((poll) => sameJson(toPlain(poll.toJSON()), { $type: 'contestedDocumentResourceVotePoll', contractId: DPNS_CONTRACT_ID, documentTypeName: 'domain', indexName: CONTESTED_INDEX, indexValues: values }))) contest.endsAt = Number(entry.timestampMs);
     }
-    from = BigInt(entries.at(-1).timestampMs);
+    const last = entries.length ? BigInt(entries.at(-1).timestampMs) : from;
+    if (entries.reduce((n, e) => n + e.votePolls.length, 0) < PAGE || last === from) break;
+    from = last;
   }
   if (contest.endsAt !== null) contest.joinUntil = contest.endsAt - (window.voteMs - window.joinMs);
   return contest;
@@ -121,7 +124,7 @@ export async function dpnsState(sdk, m, intent, network) {
   const own = docs(await retry(() => sdk.documents.query({ dataContractId: DPNS_CONTRACT_ID, documentTypeName: 'preorder', where: [['$ownerId', '==', ownerId]], limit: 100 })));
   const named = docs(await retry(() => sdk.documents.query({ dataContractId: DPNS_CONTRACT_ID, documentTypeName: 'preorder', where: [['nameHash', '==', b64(nameHash)]], orderBy: [['$createdAtBlockHeight', 'asc']], limit: 100 })));
   const status = toPlain((await retry(() => sdk.system.status())).toJSON());
-  const now = Number(status.time?.block ?? Date.now());
+  const now = Math.max(Number(status.time?.block ?? 0), Date.now());
   const balance = BigInt((await retry(() => sdk.identities.balance(ownerId))) ?? 0n);
   const nonce = BigInt((await retry(() => sdk.identities.contractNonce(ownerId, DPNS_CONTRACT_ID))) ?? 0n) & 0xffffffffffn;
   const holds = (d) => typeof d.nameHash === 'string' && base64ToHex(d.nameHash) === hex(nameHash);
@@ -130,7 +133,7 @@ export async function dpnsState(sdk, m, intent, network) {
   const preorder = pj ? told(pj) : null;
   // Another identity's preorder of the same name counts only if it knew the name: its ownerNameHash must be its own.
   const valid = (d) => typeof d.ownerNameHash === 'string' && base64ToHex(d.ownerNameHash) === hex(sha256d(concatBytes(unbase58(d.$ownerId), name)));
-  const rivals = named.filter((d) => d.$ownerId !== ownerId && holds(d) && valid(d)).map(told);
+  const rivals = named.filter((d) => d.$ownerId !== ownerId && holds(d) && valid(d)).map(told).filter((r) => r.expiresAt > now);
   let fundToJoin = null;
   let contest = null;
   if (isContestedLabel(label)) {
