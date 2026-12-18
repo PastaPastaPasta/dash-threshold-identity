@@ -618,6 +618,8 @@ function factsOf(intent, { full = false, derived = null } = {}) {
       rows.push(['Owner', idLabel(intent.ownerId)]);
       if (intent.contractId) rows.push(['Contract', `<code class="wrap">${esc(intent.contractId)}</code>`], ['New version', esc(intent.version)]);
       rows.push(['Document types', esc(Object.keys(intent.contract?.documentSchemas ?? {}).join(', ') || 'none')]);
+      if (intent.contractGroup) rows.push(['Registers group', `<strong>${esc(intent.contractGroup.name)}</strong>: ${esc(intent.contractGroup.description)}<br>${derived?.groupId ? `<code class="wrap" data-derived="groupId">${esc(derived.groupId)}</code><br>` : ''}Owned by this identity alone, with no admins.`]);
+      if (intent.contractGroupMemberships?.length) rows.push(['Joins groups', intent.contractGroupMemberships.map((ms) => `<code class="wrap">${esc(ms.contractGroupId)}</code> ${ms.contractGroupId === derived?.groupId ? '<span class="dh-badge dh-badge--info">the new group</span> ' : ''}<span class="muted">${esc(ms.member === 'contract' ? 'whole contract' : ms.member?.documentType !== undefined ? `document type ${ms.member.documentType}` : `token ${ms.member?.token}`)}</span>`).join('<br>')]);
       break;
     case 'identity-create':
       rows.push(['Funded by', `asset lock <code class="wrap">${esc(short(intent.assetLockProof?.txid, 16))}</code>`], ['Keys', esc((intent.keys ?? []).map((k) => SLOT_NAMES[k.slot] ?? k.slot).join(', '))]);
@@ -698,6 +700,18 @@ const creditsOf = (text) => {
   return (BigInt(whole) * CREDITS_PER_DASH + BigInt(frac.padEnd(11, '0'))).toString();
 };
 
+function groupArgs(f, plan) {
+  const joins = (f.joinGroups ?? '').split(/[\s,]+/).filter(Boolean);
+  const register = f.registerGroup === 'on';
+  if (plan) {
+    if (register || joins.length) throw new Error('A contract plan carries its own groups; clear the contract group fields');
+    return {};
+  }
+  if (register && !(f.groupName?.trim() && f.groupDescription?.trim())) throw new Error('Give the new contract group a name and a description');
+  const memberships = [...(register && f.joinNew === 'on' ? ['new'] : []), ...joins].map((contractGroupId) => ({ contractGroupId, member: 'contract' }));
+  return { contractGroup: register ? { name: f.groupName.trim(), description: f.groupDescription.trim() } : undefined, contractGroupMemberships: memberships };
+}
+
 function newProposal(id) {
   const k = KINDS[kind];
   const field = (name, label, help = '', attrs = '', mono = false) => `<div class="dh-field"><label class="dh-field__label" for="np-${name}">${label}</label><input class="dh-input${mono ? ' dh-input--mono' : ''}" id="np-${name}" name="${name}" ${attrs}>${help ? `<p class="dh-field__help">${help}</p>` : ''}</div>`;
@@ -708,7 +722,15 @@ function newProposal(id) {
     document: field('contractId', 'Contract id', '', 'required autocomplete="off" spellcheck="false"') + field('documentType', 'Document type', '', 'required autocomplete="off"')
       + `<div class="dh-field"><label class="dh-field__label" for="np-action">Change</label><select class="dh-select" id="np-action" name="action"><option value="create">Create a document</option><option value="replace">Replace a document</option><option value="delete">Delete a document</option></select></div>`
       + field('documentId', 'Document id', 'Only for replace and delete.', 'autocomplete="off" spellcheck="false"') + area('properties', 'Document fields (JSON)', '', '{"message": "hello"}'),
-    'contract-create': area('contract', 'Contract (JSON)', 'The document schemas, or a full contract with <code>documentSchemas</code>.', '{"note": {"type": "object", ...}}'),
+    'contract-create': area('contract', 'Contract (JSON)', 'The document schemas, a full contract with <code>documentSchemas</code>, or a contract plan (<code>"type": "contract-create"</code> with <code>expected</code> ids), which pins the nonce, groups and resulting ids and is refused unless they match exactly.', '{"note": {"type": "object", ...}}')
+      + `<details class="dh-disclosure" id="d-groups"><summary><span>Contract groups <span class="dh-field__optional">optional</span></span></summary>
+        <p class="dh-field__help">A contract can join groups only when it is created. A plan file carries its own groups; leave these empty with one.</p>
+        <label class="dh-check"><input type="checkbox" name="registerGroup"> Register a new contract group. The identity becomes its only owner, with no admins.</label>
+        ${field('groupName', 'Group name', 'Up to 64 characters.', 'autocomplete="off" maxlength="64"')}
+        ${field('groupDescription', 'Group description', 'Up to 256 characters.', 'autocomplete="off" maxlength="256"')}
+        <label class="dh-check"><input type="checkbox" name="joinNew" checked> The contract joins the new group</label>
+        ${field('joinGroups', 'Existing groups to join', 'Group ids, comma separated. The whole contract joins each. The identity must own the group or be one of its admins.', 'autocomplete="off" spellcheck="false"', true)}
+      </details>`,
     'contract-update': field('contractId', 'Contract id', '', 'required autocomplete="off" spellcheck="false"') + area('contract', 'New contract (JSON)'),
     'identity-update': field('addKeys', 'Keys to add', 'Ceremony id and key name, comma separated, e.g. <code>7801516c/master</code>.', 'autocomplete="off" spellcheck="false"') + field('disableKeyIds', 'Key numbers to disable', 'Comma separated, e.g. 0, 1.', 'autocomplete="off"'),
   };
@@ -803,6 +825,7 @@ function reviewDialog(r, offerSign) {
     <p class="dlg__lede">Proposed by ${esc(r.proposer)}${r.proposal?.note ? `, with the note "${esc(r.proposal.note)}"` : ''}.</p>
     ${r.ok ? '<p class="checked-line"><span class="dh-badge dh-badge--info">checked</span> Your page rebuilt this transaction and it matches the proposal; details below.</p>' : ''}
     ${r.attention?.length ? `<div class="dh-notice dh-notice--warn"><p><strong>This puts keys under a group's control.</strong> Check who holds them:</p><pre>${esc(r.attention.join('\n'))}</pre></div>` : ''}
+    ${r.contractGroups?.length ? `<div class="dh-notice dh-notice--warn"><p><strong>This contract create changes contract groups.</strong> A contract's groups are fixed when it is created. Check each one:</p><ul>${r.contractGroups.map((l) => `<li>${esc(l)}</li>`).join('')}</ul></div>` : ''}
     ${r.warnings.length ? `<div class="dh-notice dh-notice--info"><ul>${r.warnings.map((p) => `<li>${esc(p)}</li>`).join('')}</ul></div>` : ''}
     ${offerSign && r.ok && r.intent?.recipientId ? sentBefore(r) : ''}
     ${offerSign && r.ok && typeof r.intent?.amount === 'string' ? `<div class="confirm"><p>Before you sign, check with another member, not only ${esc(r.proposer)}, that the group agreed to send <strong>${esc(dashOfCredits(r.intent.amount))} ${esc(platform.unit ?? unit(identity()?.network))}</strong>${share(r.intent.amount, r.intent.identityId)} to:</p><p class="recipient"><code>${esc(chunked(r.intent.recipientId ?? r.intent.outputAddress))}</code></p></div>` : ''}
@@ -812,6 +835,7 @@ function reviewDialog(r, offerSign) {
       <li>The signing key is the group's own key, with the level Platform requires for this.</li>
       <li>On Platform, that key is enabled on the identity and the nonce is current.</li>
     </ul></div>` : ''}
+    ${r.intent?.type === 'contract-create' && r.signableSha256 ? `<p class="note">SHA-256 of the bytes your share signs: <code class="wrap">${esc(r.signableSha256)}</code>. A contract plan's <code>expected.signableSha256</code> should be the same.</p>` : ''}
     ${r.problems.length ? `<div class="dh-notice dh-notice--error"><p><strong>Why not to sign</strong></p><ul>${r.problems.map((p) => `<li>${esc(p)}</li>`).join('')}</ul></div>` : ''}
     <details class="dh-disclosure"><summary><span>The exact transaction your share signs (${esc(r.decoded?.action ?? 'decoded')})</span></summary><pre>${esc(JSON.stringify(r.decoded?.json, null, 2))}</pre></details>
     <details class="dh-disclosure"><summary><span>The proposal as written</span></summary><pre>${esc(JSON.stringify(r.intent, null, 2))}</pre></details>
@@ -820,7 +844,7 @@ function reviewDialog(r, offerSign) {
     <div class="dh-actions dh-actions--end dlg__foot">
       ${offerSign ? '<button class="dh-btn dh-btn--quiet" data-action="show-reject">Reject…</button>' : ''}
       <button class="dh-btn" data-action="close">${offerSign && r.ok ? 'Not now' : 'Close'}</button>
-      ${offerSign && r.ok ? `<button class="dh-btn dh-btn--primary" data-action="sign" data-id="${esc(r.id)}" data-network="${esc(r.proposal?.network ?? '')}" data-expect="${esc(expectOf(r.intent))}" data-ack="${r.attention?.length ? 1 : 0}">Sign with my share</button>` : ''}
+      ${offerSign && r.ok ? `<button class="dh-btn dh-btn--primary" data-action="sign" data-id="${esc(r.id)}" data-network="${esc(r.proposal?.network ?? '')}" data-expect="${esc(expectOf(r.intent))}" data-ack="${r.attention?.length ? 1 : 0}" data-groups="${r.contractGroups?.length ? 1 : 0}">Sign with my share</button>` : ''}
     </div>`);
 }
 
@@ -932,7 +956,11 @@ document.addEventListener('submit', async (e) => {
     case 'propose': {
       const args = { identityId: identity()?.identityId, note: f.note, signer: f[`signer-${kind}`] || KINDS[kind].slot };
       try {
-        if (kind === 'contract-create' || kind === 'contract-update') { const c = JSON.parse(f.contract); args.contract = c.documentSchemas ? c : { documentSchemas: c }; }
+        if (kind === 'contract-create' || kind === 'contract-update') {
+          const c = JSON.parse(f.contract);
+          if (kind === 'contract-create' && c?.type === 'contract-create' && c.expected) args.plan = c;
+          else args.contract = c.documentSchemas ? c : { documentSchemas: c };
+        }
         if (kind === 'contract-update' || kind === 'document') args.contractId = f.contractId;
         if (kind === 'document') Object.assign(args, { documentType: f.documentType, action: f.action, documentId: f.documentId || undefined, properties: f.properties ? JSON.parse(f.properties) : undefined });
       } catch {
@@ -940,6 +968,7 @@ document.addEventListener('submit', async (e) => {
         return;
       }
       try {
+        if (kind === 'contract-create') Object.assign(args, groupArgs(f, Boolean(args.plan)));
         if (kind === 'credit-transfer') Object.assign(args, { recipientId: f.recipientId.trim(), amount: creditsOf(f.amount) });
         if (kind === 'credit-withdrawal') Object.assign(args, { toAddress: f.toAddress.trim(), amount: creditsOf(f.amount) });
       } catch (err) {
@@ -1058,7 +1087,7 @@ document.addEventListener('click', (e) => {
     case 'sign':
       if (!gatePassed(b.dataset.expect, b.dataset.network)) break;
       dialog.close();
-      act('Sign', () => api('POST', '/api/approve', { id: b.dataset.id, acknowledgeKeys: b.dataset.ack === '1', confirmMainnet: isMainnet(b.dataset.network) }), { done: 'Signed with your share' });
+      act('Sign', () => api('POST', '/api/approve', { id: b.dataset.id, acknowledgeKeys: b.dataset.ack === '1', acknowledgeGroups: b.dataset.groups === '1', confirmMainnet: isMainnet(b.dataset.network) }), { done: 'Signed with your share' });
       break;
     case 'execute': {
       const p = proposals().find((x) => x.id === b.dataset.id);

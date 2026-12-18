@@ -85,10 +85,10 @@ export class NetworkSession extends Session {
     return super.prepare(kind, args);
   }
 
-  async propose(network, intent, note) {
+  async propose(network, intent, note, check) {
     this.writable('Proposing');
     this.onNetwork(network, 'this proposal');
-    return super.propose(network, intent, note);
+    return super.propose(network, intent, note, check);
   }
 
   async approve(proposalId, options) {

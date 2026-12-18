@@ -6,8 +6,9 @@ import { openRoom, loadRoom, addMessages, journal } from './store.mjs';
 import { envelopeId } from './envelope.mjs';
 import { sync as relaySync, push } from './relay/client.mjs';
 import { connect, retry, errorText } from './platform/sdk.mjs';
-import { makeProposalBody, reviewProposal, signedTransition } from './proposals.mjs';
-import { describeIntent } from './platform/transitions.mjs';
+import { makeProposalBody, reviewProposal, signedTransition, contractGroupChecks } from './proposals.mjs';
+import { readPlan, planIntent, planProblems } from './plan.mjs';
+import { describeIntent, contractGroupId } from './platform/transitions.mjs';
 import * as core from './platform/core.mjs';
 import { network as networkOf, roomNetwork, roomPrefix } from './networks.mjs';
 import { sha256hex, hex, assert, toPlain, getOwn, sleep, base64ToHex, canonical } from './util.mjs';
@@ -459,8 +460,9 @@ export class Session {
     return out;
   }
 
-  async propose(network, intent, note = '') {
+  async propose(network, intent, note = '', check = () => {}) {
     const body = await makeProposalBody(network, intent, note);
+    check(body);
     const [envelope] = await this.post([participant.propose(this.keys, this.data.room, body)]);
     const id = envelopeId(envelope);
     return { id, summary: describeIntent(intent), derived: body.derived };
@@ -483,10 +485,32 @@ export class Session {
     const signer = args.signer !== undefined ? this.signerFor(id, args.signer) : null;
     const base = { userFeeIncrease: args.userFeeIncrease ?? 0 };
     let intent;
+    let plan = null;
     switch (kind) {
-      case 'contract-create':
-        intent = { type: kind, ...base, ownerId: id.identityId, identityNonce: String(ctx.nonce + 1n), protocolVersion: ctx.protocolVersion, contract: args.contract, signer };
+      case 'contract-create': {
+        const nextNonce = String(ctx.nonce + 1n);
+        if (args.plan) {
+          plan = readPlan(args.plan);
+          assert(plan.network === network, `the contract plan is for ${plan.network}, but identity ${id.identityId} is on ${network}`);
+          assert(plan.ownerId === id.identityId, `the contract plan registers for identity ${plan.ownerId}, not ${id.identityId}`);
+          assert(plan.identityNonce === nextNonce, `the contract plan was made for identity nonce ${plan.identityNonce}, but the identity's next nonce is ${nextNonce}; ids derive from the nonce, so make the plan again`);
+          assert(plan.protocolVersion === ctx.protocolVersion, `the contract plan was built for protocol ${plan.protocolVersion}, but ${network} runs protocol ${ctx.protocolVersion}; make the plan again`);
+          intent = planIntent(plan, { signer, userFeeIncrease: base.userFeeIncrease });
+        } else {
+          const newGroup = () => {
+            assert(args.contractGroup, 'only a create that registers a contract group can join "new"');
+            return contractGroupId(id.identityId, nextNonce);
+          };
+          intent = {
+            type: kind, ...base, ownerId: id.identityId, identityNonce: nextNonce, protocolVersion: ctx.protocolVersion, contract: args.contract, signer,
+            ...(args.contractGroup ? { contractGroup: args.contractGroup } : {}),
+            ...(args.contractGroupMemberships?.length ? { contractGroupMemberships: args.contractGroupMemberships.map((ms) => (ms.contractGroupId === 'new' ? { ...ms, contractGroupId: newGroup() } : ms)) } : {}),
+          };
+        }
+        const groupProblems = await contractGroupChecks(ctx.sdk, intent);
+        assert(!groupProblems.length, groupProblems.join('; '));
         break;
+      }
       case 'contract-update': {
         const contract = await retry(() => ctx.sdk.contracts.fetch(args.contractId));
         assert(contract, `contract ${args.contractId} not found`);
@@ -542,7 +566,10 @@ export class Session {
       default:
         throw new Error(`unknown proposal kind ${kind}`);
     }
-    return this.propose(network, intent, args.note ?? '');
+    return this.propose(network, intent, args.note ?? '', (body) => {
+      const problems = plan ? planProblems(plan, body) : [];
+      assert(!problems.length, `refusing to propose: the result does not match the contract plan: ${problems.join('; ')}`);
+    });
   }
 
   async checkAmount(ctx, identityId, amount) {
@@ -558,20 +585,21 @@ export class Session {
     return { s, p };
   }
 
-  async review(proposalId, { online = true } = {}) {
+  async review(proposalId, { online = true, plan = null } = {}) {
     await this.sync();
     const { s, p } = this.findProposal(proposalId);
     const sdk = online ? await this.sdk(p.body.network).catch(() => null) : null;
-    const report = await reviewProposal(s, p.id, { sdk, online, me: this.keys.authPub });
+    const report = await reviewProposal(s, p.id, { sdk, online, me: this.keys.authPub, plan: plan ? readPlan(plan) : null });
     return { id: p.id, proposer: s.hellos[p.from]?.name, ...report, proposal: this.proposalSummary(s, p), intent: p.body.intent };
   }
 
-  async approve(proposalId, { confirm = async () => true, online = true, acknowledgeKeys = false, confirmMainnet = false } = {}) {
-    const report = await this.review(proposalId, { online });
+  async approve(proposalId, { confirm = async () => true, online = true, acknowledgeKeys = false, acknowledgeGroups = false, confirmMainnet = false, plan = null } = {}) {
+    const report = await this.review(proposalId, { online, plan });
     assert(report.proposal?.network !== 'mainnet' || confirmMainnet, 'this signs a Mainnet transition; confirm it explicitly (--confirm-mainnet)');
     assert(report.ok, `refusing to approve: ${report.problems.join('; ')}`);
     assert(!report.proposal.approvedByMe, 'you already approved this proposal');
     assert(!report.attention.length || acknowledgeKeys, `this proposal puts keys under a group's control; review who holds them and approve again acknowledging that:\n${report.attention.join('\n')}`);
+    assert(!report.contractGroups.length || acknowledgeGroups, `this contract create registers or joins contract groups; check them and approve again acknowledging that:\n${report.contractGroups.join('\n')}`);
     if (!(await confirm(report))) return { id: report.id, approved: false };
     await this.post([participant.approve(this.seed, this.keys, this.data.room, this.state(), report.id)]);
     return { id: report.id, approved: true, status: this.findProposal(report.id).p.status };
