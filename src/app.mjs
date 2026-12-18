@@ -19,7 +19,7 @@ const CONSUMED = /already completely used/i;
 const DEAD_LOCK = /only has \d+ credits left|is trying to be replayed/i;
 const UNSURE = /deadline|timed? ?out|transport|unavailable|unconfirmed|no available addresses|already in (mempool|chain)|connection|network error|failed to fetch/i;
 const SPENDS = ['credit-transfer', 'credit-withdrawal'];
-const consensus = (e) => Number(e?.code) > 0 || e?.name === 'StateTransitionBroadcastError';
+const consensus = (e) => Number(e?.code) >= 10000;
 const unsure = (e) => !consensus(e) && UNSURE.test(errorText(e));
 export const SETTLE_MS = 120000;
 export const TOPUP_FEE_ALLOWANCE = 50000n * 1000n;
@@ -70,8 +70,10 @@ async function observed(sdk, intent, derived) {
 
 // Sends a signed transition, then takes whichever comes first: Platform's own answer to the wait, or a proved
 // read (landed) that shows the change. The wait endpoint can time out for minutes after the block is in.
-// Once a node has taken the transition, only a consensus error is a refusal; anything else leaves the outcome open.
-async function settle(sdk, st, landed, { pollMs = 3000, patienceMs = SETTLE_MS, readsAfterAnswer = 10 } = {}) {
+// Once a node has taken the transition, only a consensus error (codes from 10000; DAPI's own failures carry
+// gRPC codes) is a refusal; anything else leaves the outcome open. With needsAnswer the read alone settles
+// nothing, because it cannot tell a transition that ran from one refused in its block.
+async function settle(sdk, st, landed, { pollMs = 3000, patienceMs = SETTLE_MS, readsAfterAnswer = 10, needsAnswer = false } = {}) {
   let answer = null;
   let sendError = null;
   try {
@@ -84,16 +86,18 @@ async function settle(sdk, st, landed, { pollMs = 3000, patienceMs = SETTLE_MS, 
   const until = Date.now() + patienceMs;
   let reads = 0;
   for (;;) {
-    if (await landed().catch(() => false)) {
-      if (!answer) await Promise.race([answered, sleep(pollMs)]);
-      return answer?.error && consensus(answer.error) ? { refused: answer.error } : { landed: true };
-    }
     const heard = answer;
     if (heard?.error && consensus(heard.error)) return { refused: heard.error };
     const accepted = Boolean(heard) && (heard.ok || SNAPSHOT.test(errorText(heard.error)));
     const lastError = (heard?.error && !accepted ? heard.error : sendError) ?? null;
-    if (heard && !(heard.error && unsure(heard.error)) && ++reads >= readsAfterAnswer) return accepted ? { unseen: true, proved: heard.ok === true } : { unknown: lastError };
-    if (Date.now() >= until) return { unknown: lastError };
+    const seen = await landed().catch(() => false);
+    if (seen && (accepted || !needsAnswer)) {
+      if (!answer) await Promise.race([answered, sleep(pollMs)]);
+      return answer?.error && consensus(answer.error) ? { refused: answer.error } : { landed: true };
+    }
+    const final = seen || (heard && !(heard.error && unsure(heard.error)));
+    if (final && ++reads >= readsAfterAnswer) return accepted ? { unseen: true, proved: heard.ok === true } : { unknown: lastError, seen };
+    if (Date.now() >= until) return { unknown: lastError, seen };
     await sleep(pollMs);
   }
 }
@@ -653,24 +657,25 @@ export class Session {
     const sdk = await this.sdk(p.body.network);
     const stHash = built.st.hash(false);
     const spends = SPENDS.includes(intent.type);
-    const rival = Object.values(s.proposals).some((q) => q.id !== p.id && q.status !== 'invalid' && sameNonce(q.body.intent, intent));
-    const balance = async () => BigInt((await sdk.identities.balance(intent.identityId)) ?? 0n);
-    const earlier = p.broadcasts.filter((b) => b.from === this.keys.authPub).map((b) => b.result.balanceBefore).find((b) => typeof b === 'string' && /^[0-9]{1,20}$/.test(b));
-    const before = spends ? BigInt(earlier ?? (await retry(balance))) : null;
+    const rival = Object.values(s.proposals).find((q) => q.id !== p.id && q.status !== 'invalid' && sameNonce(q.body.intent, intent));
     const seen = () => observed(sdk, intent, built.derived);
-    const landed = async () => (await seen()) && (!spends || before - (await balance()) >= BigInt(intent.amount));
-    const used = !rival && (await retry(seen).catch(() => false));
-    const open = (message, last) => ({ ok: false, stHash, unknown: true, ...(spends ? { balanceBefore: String(before) } : {}), error: `Outcome unknown: ${message}${last ? ` Last error from Platform: ${errorText(last)}` : ''}` });
+    const used = await retry(seen).catch(() => false);
+    const mine = p.broadcasts.some((b) => b.from === this.keys.authPub && b.result.ok === true && b.result.confirmed === true);
+    const open = (message, last) => ({ ok: false, stHash, unknown: true, error: `Outcome unknown: ${message}${last ? ` Last error from Platform: ${errorText(last)}` : ''}` });
     let result;
-    if (used && (!spends || p.executedBy?.result.confirmed === true || (earlier !== undefined && (await retry(landed).catch(() => false))))) {
-      result = { ok: true, stHash, confirmed: true, note: intent.type === 'identity-create' ? 'the identity already exists; not broadcast again' : !spends ? 'already on Platform: a proved read shows this change; not broadcast again' : p.executedBy?.result.confirmed === true ? 'already on Platform: this proposal was confirmed when it was sent, and its nonce is used; not broadcast again' : 'already on Platform: its nonce is used and the amount has left the identity since it was first sent; not broadcast again' };
+    if (used && !rival && (!spends || mine)) {
+      result = { ok: true, stHash, confirmed: true, note: intent.type === 'identity-create' ? 'the identity already exists; not broadcast again' : spends ? 'already on Platform: you confirmed this proposal when you sent it, and its nonce is used; not broadcast again' : 'already on Platform: a proved read shows this change; not broadcast again' };
     } else if (used) {
-      result = open(`nothing was sent now, because this transaction's nonce is already used on Platform and it can no longer apply. Either an earlier attempt to send it went through, or another transaction used the nonce. The identity now holds ${await retry(balance)} credits; check that and the recipient before proposing it again.`);
+      result = open(rival
+        ? `nothing was sent now. Platform already shows a change with this nonce, and proposal ${rival.id.slice(0, 12)} in this group uses the same nonce, so it could be from either. Check on Platform which one went through before proposing again.`
+        : p.executedBy?.result.confirmed === true
+          ? `nothing was sent now. This transaction's nonce is already used on Platform, and ${s.hellos[p.executedBy.from]?.name ?? 'another member'} recorded sending and confirming this proposal. Your own read cannot tell a transfer that went through from one refused when it ran, so ask them or check the recipient.`
+          : 'nothing was sent now, because this transaction\'s nonce is already used on Platform and it can no longer apply. Either an earlier attempt to send it went through, or it was refused when it ran, or another transaction used the nonce. Check the recipient before proposing it again.');
     } else {
-      const out = await settle(sdk, built.st, landed, { pollMs: this.pollMs, patienceMs: this.settleMs });
+      const out = await settle(sdk, built.st, seen, { pollMs: this.pollMs, patienceMs: this.settleMs, needsAnswer: spends });
       if (out.landed) result = { ok: true, stHash, confirmed: true };
       else if (out.refused) result = { ok: false, stHash, error: errorText(out.refused) };
-      else if (spends && (await seen().catch(() => false))) result = open(`Platform used this transaction's nonce, but the identity's balance did not fall by the amount (${before} credits before, ${await balance().catch(() => 'unknown')} now). It was either refused when it ran, or it went through while other credits arrived. Check the recipient before proposing it again.`, out.unknown);
+      else if (spends && out.seen) result = open('Platform used this transaction\'s nonce but did not answer whether it went through, and a transaction that is refused when it runs uses its nonce too. Check the recipient before proposing it again.', out.unknown);
       else result = open(`the transaction was sent${out.unseen ? `, and Platform answered${out.proved ? ' that it ran' : ''}` : ''}, but a proved read does not show the change yet. It may still go through, so do not propose it again. Broadcast this same proposal again in a minute: the signed transaction cannot apply twice, and if it already went through that is reported as already on Platform.`, out.unknown);
     }
     if (result.ok && intent.type === 'identity-create') {
