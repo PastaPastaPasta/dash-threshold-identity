@@ -374,7 +374,7 @@ test('a mismatched InstantSend proof falls back to the ChainLock for the same tr
 async function rejectedInstantRegistration(t, onReject) {
   const chain = fakeChain({ instant: true, utxos: [fundingCoin(500000)] });
   const sdk = fakeSdk();
-  sdk.stateTransitions = { broadcastAndWait: async () => {
+  sdk.stateTransitions = { waitForResponse: async () => {}, broadcastStateTransition: async () => {
     onReject?.();
     throw new Error('10513 Instant lock proof signature is invalid');
   } };
@@ -424,7 +424,7 @@ test('a rejected InstantSend top-up can retry once with the same outpoint and a 
   let sends = 0;
   sdk.identities.fetch = async () => ({});
   sdk.identities.balance = async () => sends === 2 ? 250000000n : 0n;
-  sdk.stateTransitions = { broadcastAndWait: async (st) => {
+  sdk.stateTransitions = { waitForResponse: async () => {}, broadcastStateTransition: async (st) => {
     if (++sends === 1) {
       chain.mine();
       throw new Error('InvalidInstantAssetLockProofSignatureError');

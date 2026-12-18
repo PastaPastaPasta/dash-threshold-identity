@@ -184,7 +184,7 @@ function seats(people, { threshold, filled = () => false, label = () => '', done
 }
 
 function quorumRule(n, t, { done = false, refused: no = false } = {}) {
-  if (no) return `<p class="quorum__rule"><span class="quorum__count">${n} signed</span>, ${t} needed. Platform refused it; see below.</p>`;
+  if (no) return `<p class="quorum__rule"><span class="quorum__count">${n} signed</span>, ${t} needed. ${no === 'unconfirmed' ? 'It was sent, but Platform has not confirmed it yet' : 'Platform refused it'}; see below.</p>`;
   if (done) return `<p class="quorum__rule"><span class="quorum__count">${n} signed</span>. Done on Platform.</p>`;
   return `<p class="quorum__rule"><span class="quorum__count">${n} signed</span>, ${t} needed.${n >= t ? ' Enough to go ahead.' : ` ${t - n} more to go.`}${n === 0 ? ' Proposing doesn\'t count as signing.' : ''}</p>`;
 }
@@ -567,12 +567,12 @@ function proposalCard(p, { focus = false } = {}) {
     </header>
     <p class="proposal__meta">Proposed by ${esc(p.proposer)} ${esc(ago(p.at))}${p.note ? `. ${esc(p.note)}` : ''}</p>
     ${facts(p.intent, { derived: p.derived }) || `<ul class="proposal__summary">${p.summary.map((l) => `<li>${esc(l)}</li>`).join('')}</ul>`}
-    ${first ? seats(first.people, { threshold: first.r.threshold, done: p.status === 'executed', refused: p.status === 'ready' && refused(p), filled: (x) => first.r.approvals.includes(x.index), label: (x) => (first.r.approvals.includes(x.index) ? 'signed' : '') }) : ''}
+    ${first ? seats(first.people, { threshold: first.r.threshold, done: p.status === 'executed', refused: p.status === 'ready' && refused(p) && (unconfirmed(p) ? 'unconfirmed' : true), filled: (x) => first.r.approvals.includes(x.index), label: (x) => (first.r.approvals.includes(x.index) ? 'signed' : '') }) : ''}
     ${reqs.length > 1 && p.status !== 'executed' ? `<p class="note">Needs signatures for ${reqs.length} keys; the count above is for the ${esc(SLOT_NAMES[first.r.slot] ?? first.r.slot)}.</p>` : ''}
     ${p.rejections.map((r) => `<p class="dh-notice dh-notice--warn">${esc(r.by)} rejected it: ${esc(r.reason || 'no reason given')}</p>`).join('')}
     ${p.rejectedByMe && !blocked(p) && p.status === 'collecting' ? '<p class="note">You rejected this proposal.</p>' : ''}
     ${blocked(p) ? '<p class="note">Too many members rejected it for it to get enough signatures. It can no longer be sent; propose it again if the group changes its mind.</p>' : ''}
-    ${replaced(p) ? '<p class="note">Another proposal with the same nonce went through first, so this one can no longer be sent. Propose it again if it is still needed.</p>' : p.status === 'executed' ? '' : p.broadcasts.filter((b) => !b.ok).slice(-1).map((b) => `<div class="dh-notice dh-notice--error"><p>${esc(b.by)} tried to send it, and Platform refused: ${esc(plainError(b.error))}</p><details id="d-err-${esc(p.id.slice(0, 16))}"><summary>What Platform said</summary><pre>${esc(b.error)}</pre></details></div>`).join('')}
+    ${replaced(p) ? '<p class="note">Another proposal with the same nonce went through first, so this one can no longer be sent. Propose it again if it is still needed.</p>' : p.status === 'executed' ? '' : p.broadcasts.filter((b) => !b.ok).slice(-1).map((b) => `<div class="dh-notice dh-notice--${b.unknown ? 'warn' : 'error'}"><p>${b.unknown ? `${esc(b.by)} sent it, but Platform has not confirmed it yet. It may still go through, so do not propose it again. Send it again in a minute: the same signed transaction cannot apply twice, and if it already went through you will see it is done.` : b.error?.startsWith('Not sent: ') ? `${esc(b.by)} did not send it. ${esc(b.error.slice(10))}.` : `${esc(b.by)} tried to send it, and Platform refused: ${esc(plainError(b.error))}`}</p><details id="d-err-${esc(p.id.slice(0, 16))}"><summary>What Platform said</summary><pre>${esc(b.error)}</pre></details></div>`).join('')}
     <div class="dh-actions">
       ${sign ? `<button class="dh-btn dh-btn--primary" data-action="review" data-id="${esc(p.id)}" data-sign="1">Review and sign</button>` : ''}
       ${execute ? `<button class="dh-btn${failed ? '' : ' dh-btn--primary'}" data-action="execute" data-id="${esc(p.id)}">${failed ? 'Try sending again' : p.type === 'identity-create' ? 'Create the identity' : 'Broadcast to Platform'}</button>` : ''}
@@ -647,6 +647,7 @@ function plainError(text) {
 
 const titleOf = (type) => KINDS[type]?.title ?? (type === 'identity-create' ? 'Create the identity' : type);
 const refused = (p) => p.broadcasts.some((b) => !b.ok);
+const unconfirmed = (p) => p.broadcasts.filter((b) => !b.ok).at(-1)?.unknown === true;
 const nonceOf = (i) => (i?.nonce ?? i?.identityNonce) !== undefined ? `identity|${i.identityId ?? i.ownerId}|${i.nonce ?? i.identityNonce}` : i?.identityContractNonce !== undefined ? `contract|${i.ownerId}|${i.contractId}|${i.identityContractNonce}` : null;
 const replaced = (p) => ['ready', 'collecting'].includes(p.status) && nonceOf(p.intent) !== null && proposals().some((q) => q !== p && q.status === 'executed' && nonceOf(q.intent) === nonceOf(p.intent));
 
@@ -657,7 +658,7 @@ function doneRow(p) {
 
 function statusBadge(p) {
   const map = {
-    executed: ['good', 'done'], ready: refused(p) ? ['bad', 'refused by Platform'] : ['info', 'ready to broadcast'], collecting: [canSign(p) ? 'warn' : 'info', canSign(p) ? 'needs your signature' : p.approvedByMe ? 'you signed' : 'collecting signatures'],
+    executed: ['good', 'done'], ready: unconfirmed(p) ? ['warn', 'sent, not confirmed yet'] : refused(p) ? ['bad', 'refused by Platform'] : ['info', 'ready to broadcast'], collecting: [canSign(p) ? 'warn' : 'info', canSign(p) ? 'needs your signature' : p.approvedByMe ? 'you signed' : 'collecting signatures'],
     invalid: ['bad', 'invalid'], failed: ['bad', 'failed'],
   };
   const [tone, text] = replaced(p) ? ['outline', 'replaced'] : blocked(p) ? ['bad', 'rejected'] : map[p.status] ?? ['info', p.status];
@@ -671,7 +672,8 @@ function proposalsView() {
   const groups = [
     ['Needs your signature', list.filter(canSign)],
     ['Ready to broadcast', list.filter((p) => p.status === 'ready' && !refused(p) && !replaced(p))],
-    ['Refused by Platform', list.filter((p) => p.status === 'ready' && refused(p) && !replaced(p))],
+    ['Sent, not confirmed yet', list.filter((p) => p.status === 'ready' && unconfirmed(p) && !replaced(p))],
+    ['Refused by Platform', list.filter((p) => p.status === 'ready' && refused(p) && !unconfirmed(p) && !replaced(p))],
     ['Waiting for others', list.filter((p) => p.status === 'collecting' && !canSign(p) && !blocked(p) && !replaced(p))],
     ['History', list.filter((p) => p.status === 'executed' || replaced(p))],
     ['Rejected or invalid', list.filter((p) => ['invalid', 'failed'].includes(p.status) || blocked(p))],
@@ -875,7 +877,7 @@ const broadcast = (id, mainnet = false) => act('Broadcast', async () => {
   if (!r.ok) throw new Error(r.error);
   if (idInfo) idInfo.readAt = 0;
   return r;
-}, { pending: 'Combining the signatures and sending the transaction to Platform…', done: 'Done on Platform' });
+}, { pending: 'Combining the signatures and sending the transaction to Platform, then checking it arrived. This can take up to two minutes…', done: 'Done on Platform' });
 
 const enteredGroup = () => { verifiedGroup = null; view = null; picking = false; funding = null; newCeremony = false; topping = false; topUpError = null; platform.invite = null; platform.inviteLabel = null; };
 
