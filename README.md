@@ -64,6 +64,35 @@ Before signing, `dti approve` (and the UI's **Review and sign**) refuses unless 
 
 When a proposal puts keys under a group's control (identity create, adding keys), the review lists that group's members and threshold. Signing then needs `--accept-new-keys` (or the UI's review dialog), so nobody can slip in a key held by a group they control.
 
+### Contract groups and contract plans
+
+A contract joins contract groups only in the create that registers it. `contract-create` can register a group, owned by the identity alone with no admins, and can join groups the identity owns or administers:
+
+```sh
+dti propose contract-create --schema app.json --group-name Yappr --group-description "…" --join-group new
+dti propose contract-create --schema social.json --join-group GROUP_ID
+```
+
+`new` is the group the same create registers; its id is `sha256d("contract_group" ‖ owner ‖ identity nonce as u64 big-endian)`, so it is fixed by the identity and the nonce the create uses. The review lists the group registered (id, name, description, sole owner, no admins) and every group joined, and approving needs `--accept-contract-groups` (the UI shows the same list above **Sign with my share**). Online review also checks that a registered group does not exist yet and that every joined group exists and lets the identity add to it.
+
+A registration planned elsewhere can be reproduced exactly from a **contract plan** file:
+
+```json
+{
+  "type": "contract-create",
+  "network": "testnet",
+  "ownerId": "<identity id>",
+  "identityNonce": "7",
+  "protocolVersion": 15,
+  "contract": { "config": { }, "documentSchemas": { } },
+  "contractGroup": { "name": "Yappr", "description": "…" },
+  "contractGroupMemberships": [{ "contractGroupId": "<base58>", "member": "contract" }],
+  "expected": { "contractId": "<base58>", "groupId": "<base58>", "signableSha256": "<hex>" }
+}
+```
+
+`name` (a label) and `source` (`{"file", "sha256"}`, where the contract came from) are optional and informational; they become the proposal's note when no `--note` is given. `contractGroup` and `expected.groupId` go together, only on the create that registers the group. `member` is `"contract"`, `{"documentType": NAME}` or `{"token": POSITION}`. `expected.signableSha256` (optional) is the SHA-256 of the transition's signable bytes, which leave out the signing key id and the signature, so it does not depend on which key signs; it does depend on the fee increase, so a plan cannot be combined with `--fee-increase`. `dti propose contract-create --plan FILE` (or pasting the plan into the UI's contract field) refuses the plan unless it is for the identity's network and owner, its `identityNonce` is the identity's next nonce, its protocol is the one the network runs, and the rebuilt contract id, group id and signable hash equal `expected`. Signers can check a proposal against the same file with `dti review PROPOSAL --plan FILE` or `dti approve PROPOSAL --plan FILE`; the UI's review shows the signable hash to compare by eye.
+
 The default ceremony makes four keys: MASTER (key 0, identity updates), CRITICAL (1, contracts), HIGH (2, documents) and TRANSFER (3, credit transfers and withdrawals). Pass `--keys FILE` for other layouts, such as a rotation ceremony with new key ids (see `examples/rotation-keys.json`).
 
 ### Changing members
@@ -82,7 +111,7 @@ It covers rooms and bundles, fingerprints, ceremonies (including a new one for a
 
 `web/` builds the same UI into a page that runs entirely in the browser, with the relay on the same origin, deployed at https://multisig.dashhq.org. It works on Testnet, devnets and a Local dashmate network; Mainnet writes are on (signed off 2026-11-23), behind a typed confirmation before every spend or signature. The seed phrase stays in the tab's memory. See [docs/HOSTED.md](docs/HOSTED.md) for how it reuses `src/`, the network checks and the risks of serving it from a public domain.
 
-The build is reproducible. Every served file except `index.html` is listed with its SHA-256 in `build-manifest.txt`; `index.html` carries that manifest's hash (the bundle hash, shown on the page), so the hash of `index.html` covers the whole site. Page hash of this commit: `a2c4194f5b1199158a6b1355e7543f254fd0c433e771bfeae6267dbcfbc3b744`. To check that the live site serves exactly this source, see [docs/VERIFY.md](docs/VERIFY.md). What a mainnet build would need is in [docs/MAINNET-SIGNOFF.md](docs/MAINNET-SIGNOFF.md).
+The build is reproducible. Every served file except `index.html` is listed with its SHA-256 in `build-manifest.txt`; `index.html` carries that manifest's hash (the bundle hash, shown on the page), so the hash of `index.html` covers the whole site. Page hash of this commit: `ab55de27e03fef96d9cd15e51b22f5da6ba5f01ed97cd3f507bf14801d1f6774`. To check that the live site serves exactly this source, see [docs/VERIFY.md](docs/VERIFY.md). What a mainnet build would need is in [docs/MAINNET-SIGNOFF.md](docs/MAINNET-SIGNOFF.md).
 
 ## The relay
 

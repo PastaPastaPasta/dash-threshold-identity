@@ -102,3 +102,40 @@ The same steps ran three earlier times that day on earlier commits of this branc
   - complaints judged on evidence;
   - membership-pinned relay rooms;
   - safer asset-lock handling.
+
+## Contract groups (2026-12-18)
+
+Network: Dash testnet, protocol 15. Client: `@dashevo/evo-sdk` 5.1.0. Relay: https://multisig.dashhq.org. Three members (alice, bob, carol), each a separate CLI process with its own seed and home directory.
+
+The two creates were contract plans written with Yappr's own builder (`buildCreate` in Yappr's `scripts/register-app-connect-contracts.mjs`, evo-sdk 5.1.2), for Yappr's `yappr-app-contract.json` (the anchor) and `yappr-social-contract-v21.json` (18,547 bytes unsigned, with a moderation config). For the same owner, nonce, protocol and contract file, the signable bytes dti builds equal Yappr's, and so do the whole unsigned bytes when both use the same signing key id (the key id and the signature are the only fields outside the signable bytes).
+
+| Step | Result |
+|---|---|
+| Room `2d75cca9886013885f51d3d2ad21a02d`, 2-of-3 ceremony `0d69281f…` | keys 0–3 (master, critical, high, transfer) |
+| Identity create, 15 tDASH lock, signed by bob and carol | `2oYXBQz2JeWWzfWz8W4m8DjnEoBcfS3jR6znqtZSMe8e` |
+| `propose contract-create --plan plan-social.json` before the anchor | refused: the plan was made for identity nonce 2, but the identity's next nonce is 1 |
+| Anchor, `--plan plan-app.json`: registers group "Yappr" and joins it (nonce 1) | `approve` without `--accept-contract-groups` refused; `review --plan plan-social.json` listed every mismatch; alice and carol approved with `--plan plan-app.json`; st `5172d679…1334` |
+| Social v21, `--plan plan-social.json`: joins the group (nonce 2) | bob and alice approved with the plan; st `317d04fe…f8eb` |
+
+Proved reads afterwards (height 810554):
+
+- group `FRQmaBiY9TXU6BW3gGiqLSSUEpVSzFYLQNKoAm6Dxemr`: owner `2oYXBQz2…Me8e`, no admins, name "Yappr" and the planned description;
+- contracts `GdBTh4WUktp5cN4fnWdCB7Yb6nvhtzDNvejQvu2zafc1` (anchor) and `FU81iJeJhkfT7hhbHhvMWMeE7AvBbFPLMDozmGKj1WRS` (social): both owned by the identity, both members of the group as whole contracts, and the group's member list holds both;
+- identity nonce 2.
+
+In a local `wrangler dev` build of the hosted page, a plan pasted into the contract field with a wrong `expected.signableSha256` was refused with both hashes shown, and the correct plan was proposed and showed the group it joins.
+
+### The full Yappr set from the same identity
+
+Yappr's `register-app-connect-contracts.mjs --plan --export-proposals` wrote the six contract plans of its release set for this identity, starting at its next nonce (3), with `--interim notYetUsable --election-windows 1800,1800 --election-delay 300 --challenge-cool-down 1209600`. All six were proposed with `--plan`, approved 2-of-3 with `--plan` and `--accept-contract-groups`, and broadcast in order, a different member proposing each:
+
+| Nonce | Plan | Contract | Transition hash |
+|---|---|---|---|
+| 3 | `app`: registers group `H7JU9YfV2dTZiAP19QBFipvZBzdsowsvUgemfcnkjpx8` and joins it | `5dj8QvqL37UvM4K4K2GLfE7uSMZREPDYVjP4Dq1FnYMS` | `90f70a6a…fbb8` |
+| 4 | `social` (v21, 18,546 bytes unsigned) | `HgzdGUZJXGbGNYaoCoCo1R7UJtwPaxUmFKb2w4aM8iW5` | `2672b90b…06fa` |
+| 5 | `blocks` | `DKePEqY5VizCr2RPCVoiXyAz3nJVPZ3nFUMzmy7hcRTS` | `6e33b875…b2cd` |
+| 6 | `dmV5` | `8CzjJcgjDieaoU2jCLiwrixNMC81BwMPYix4vru8aPQK` | `876edd99…cff5` |
+| 7 | `pollr` | `2iVY4XNcf5kFhTjfPhERZRHWJEU5sokvFGFcSZYsVY5K` | `979c4eee…e623` |
+| 8 | `passkeyVault` | `9AHV5hjiipcpPn2A2hXFQKZmsnqTPxzLuDTMix9apBCV` | `1cb6be5e…31b6` |
+
+Every contract id, the group id and every signable SHA-256 equalled the plan's `expected`. Proved reads at height 810597: the group is owned by the identity with no admins, each of the six contracts is owned by the identity and is a whole-contract member of the group, the group's member list holds all six, and the identity nonce is 8. The six creates cost 160.97e9 credits (Yappr's estimate: 162.49e9).

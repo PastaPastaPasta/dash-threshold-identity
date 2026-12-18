@@ -1,6 +1,7 @@
-import { buildTransition, decodeTransition, describeIntent, requirementsFor, expectedLevels, assembleSigned, validateIntent, keysAdded } from './platform/transitions.mjs';
+import { buildTransition, decodeTransition, describeIntent, requirementsFor, expectedLevels, assembleSigned, validateIntent, keysAdded, contractGroupLines, contractGroupId } from './platform/transitions.mjs';
+import { planProblems } from './plan.mjs';
 import { retry, errorText } from './platform/sdk.mjs';
-import { canonical, assert, getOwn, base64ToHex } from './util.mjs';
+import { canonical, assert, getOwn, base64ToHex, sha256hex, unhex, isHex } from './util.mjs';
 import { requirementKey } from './state.mjs';
 import { participantIndex } from './ceremony.mjs';
 import { addressToPubKeyHash } from './platform/core.mjs';
@@ -38,14 +39,14 @@ function attentionFor(state, intent, me) {
   return out;
 }
 
-export async function reviewProposal(state, proposalId, { sdk = null, online = false, me = null } = {}) {
+export async function reviewProposal(state, proposalId, { sdk = null, online = false, me = null, plan = null } = {}) {
   const p = getOwn(state.proposals, proposalId);
   assert(p, `unknown proposal ${proposalId}`);
   const { intent } = p.body;
   try {
     validateIntent(intent);
   } catch (e) {
-    return { ok: false, problems: [`malformed intent: ${e.message}`], warnings: [], attention: [], summary: [`malformed ${String(intent?.type)} proposal`], decoded: null, status: p.status };
+    return { ok: false, problems: [`malformed intent: ${e.message}`], warnings: [], attention: [], contractGroups: [], summary: [`malformed ${String(intent?.type)} proposal`], decoded: null, status: p.status };
   }
   const problems = [];
   const warnings = [];
@@ -77,6 +78,7 @@ export async function reviewProposal(state, proposalId, { sdk = null, online = f
       problems.push(`bad withdrawal address: ${e.message}`);
     }
   }
+  if (plan) problems.push(...planProblems(plan, p.body).map((x) => `does not match the contract plan: ${x}`));
   if ((intent.userFeeIncrease ?? 0) > 100) problems.push(`fee increase of ${intent.userFeeIncrease}% is unusually high`);
   if (intent.signer) {
     const info = slotInfo(state, intent.signer);
@@ -106,7 +108,21 @@ export async function reviewProposal(state, proposalId, { sdk = null, online = f
   } else {
     warnings.push('not checked against live Platform state (offline review)');
   }
-  return { ok: problems.length === 0, problems, warnings, attention: attentionFor(state, intent, me), summary: describeIntent(intent), decoded, status: p.status };
+  return { ok: problems.length === 0, problems, warnings, attention: attentionFor(state, intent, me), contractGroups: contractGroupLines(intent), signableSha256: isHex(p.body.signable) ? sha256hex(unhex(p.body.signable)) : null, summary: describeIntent(intent), decoded, status: p.status };
+}
+
+export async function contractGroupChecks(sdk, intent) {
+  if (intent.type !== 'contract-create') return [];
+  const problems = [];
+  const registered = intent.contractGroup ? contractGroupId(intent.ownerId, intent.identityNonce) : null;
+  if (registered && (await retry(() => sdk.contractGroups.info(registered)))) problems.push(`contract group ${registered} already exists`);
+  const joined = [...new Set((intent.contractGroupMemberships ?? []).map((ms) => ms.contractGroupId).filter((g) => g !== registered))];
+  for (const groupId of joined) {
+    const info = await retry(() => sdk.contractGroups.info(groupId));
+    if (!info) problems.push(`contract group ${groupId} does not exist`);
+    else if (info.ownerId !== intent.ownerId && !info.adminIds.includes(intent.ownerId)) problems.push(`identity ${intent.ownerId} is neither the owner nor an admin of contract group ${groupId} (owner ${info.ownerId}), so it cannot add this contract to it`);
+  }
+  return problems;
 }
 
 async function chainChecks(sdk, state, intent) {
@@ -137,6 +153,7 @@ async function chainChecks(sdk, state, intent) {
     const current = (await retry(() => sdk.identities.contractNonce(identityId, intent.contractId))) ?? 0n;
     if (BigInt(intent.identityContractNonce) <= current) problems.push(`identity-contract nonce is ${current}; proposal uses ${intent.identityContractNonce}`);
   }
+  if (intent.type === 'contract-create') problems.push(...(await contractGroupChecks(sdk, intent)));
   if (intent.type === 'contract-update') {
     const contract = await retry(() => sdk.contracts.fetch(intent.contractId));
     if (!contract) problems.push(`contract ${intent.contractId} not found`);

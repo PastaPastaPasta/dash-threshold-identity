@@ -1,6 +1,8 @@
 import { buildAssetLockProof } from './core.mjs';
 import { sdkModule, protocolVersionOf } from './sdk.mjs';
-import { hex, unhex, assert, toPlain, isHex } from '../util.mjs';
+import { sha256 } from '@noble/hashes/sha2.js';
+import { concatBytes, utf8ToBytes } from '@noble/hashes/utils.js';
+import { hex, unhex, assert, toPlain, isHex, canonical, base58, unbase58 } from '../util.mjs';
 
 export const INTENT_TYPES = ['identity-create', 'identity-update', 'contract-create', 'contract-update', 'document', 'credit-transfer', 'credit-withdrawal'];
 
@@ -45,11 +47,70 @@ const checkKeys = (list) => {
   assert(new Set(list.map((k) => k.keyId)).size === list.length, 'duplicate key ids');
 };
 
+export const GROUP_LIMITS = { name: 64, description: 256, memberships: 16 };
+
+export function contractGroupId(ownerId, identityNonce) {
+  const owner = unbase58(ownerId);
+  assert(owner.length === 32, `${ownerId} is not a 32-byte identifier`);
+  const nonce = new Uint8Array(8);
+  new DataView(nonce.buffer).setBigUint64(0, BigInt(identityNonce), false);
+  return base58(sha256(sha256(concatBytes(utf8ToBytes('contract_group'), owner, nonce))));
+}
+
+const groupText = (v, max) => typeof v === 'string' && v.length > 0 && [...v].length <= max && v.trim() === v && !/[\p{C}\p{Zl}\p{Zp}]/u.test(v);
+
+function checkContractGroups(intent) {
+  const g = intent.contractGroup;
+  if (g !== undefined) {
+    exactly(g, ['name', 'description']);
+    assert(unbase58(intent.ownerId).length === 32, 'bad ownerId');
+    for (const f of ['name', 'description']) assert(groupText(g[f], GROUP_LIMITS[f]), `bad contract group ${f}: 1 to ${GROUP_LIMITS[f]} characters, no control or invisible characters, no leading or trailing space`);
+  }
+  const list = intent.contractGroupMemberships;
+  if (list === undefined) return;
+  assert(Array.isArray(list) && list.length >= 1 && list.length <= GROUP_LIMITS.memberships, `contractGroupMemberships must list 1 to ${GROUP_LIMITS.memberships} groups (leave it out to join none)`);
+  const whole = new Set();
+  for (const ms of list) {
+    exactly(ms, ['contractGroupId', 'member']);
+    assert(typeof ms.contractGroupId === 'string' && ID.test(ms.contractGroupId) && unbase58(ms.contractGroupId).length === 32, 'bad contractGroupId');
+    const m = ms.member;
+    if (m === 'contract') whole.add(ms.contractGroupId);
+    else if (isObj(m) && Object.hasOwn(m, 'documentType')) {
+      exactly(m, ['documentType']);
+      assert(typeof m.documentType === 'string' && Object.hasOwn(intent.contract.documentSchemas, m.documentType), `contract group member: no document type ${JSON.stringify(m.documentType)} in this contract`);
+    } else if (isObj(m) && Object.hasOwn(m, 'token')) {
+      exactly(m, ['token']);
+      assert(isInt(m.token, 65535) && isObj(intent.contract.tokens) && Object.hasOwn(intent.contract.tokens, String(m.token)), `contract group member: no token ${m.token} in this contract`);
+    } else throw new Error('contract group member must be "contract", {"documentType": NAME} or {"token": POSITION}');
+  }
+  assert(new Set(list.map((ms) => canonical(ms))).size === list.length, 'a contract group membership is listed twice');
+  for (const ms of list) assert(ms.member === 'contract' || !whole.has(ms.contractGroupId), `contract group ${ms.contractGroupId}: the whole contract already joins it, so a part of it cannot join it as well`);
+}
+
+export function memberText(member) {
+  if (member === 'contract') return 'the whole contract';
+  if (member?.documentType !== undefined) return `document type "${member.documentType}"`;
+  return `token ${member?.token}`;
+}
+
+export function contractGroupLines(intent) {
+  if (intent.type !== 'contract-create') return [];
+  const registered = intent.contractGroup ? contractGroupId(intent.ownerId, intent.identityNonce) : null;
+  const lines = [];
+  if (intent.contractGroup) {
+    lines.push(`registers contract group ${registered}: name ${JSON.stringify(intent.contractGroup.name)}, description ${JSON.stringify(intent.contractGroup.description)}; identity ${intent.ownerId} becomes its sole owner, with no admins`);
+  }
+  for (const ms of intent.contractGroupMemberships ?? []) {
+    lines.push(`joins contract group ${ms.contractGroupId} with ${memberText(ms.member)}${ms.contractGroupId === registered ? ' (the group this create registers)' : ''}`);
+  }
+  return lines;
+}
+
 const COMMON = ['type', 'userFeeIncrease'];
 const SHAPES = {
   'identity-create': { required: [...COMMON, 'assetLockProof', 'keys'] },
   'identity-update': { required: [...COMMON, 'identityId', 'revision', 'nonce', 'addKeys', 'disableKeyIds', 'signer'] },
-  'contract-create': { required: [...COMMON, 'ownerId', 'identityNonce', 'protocolVersion', 'contract', 'signer'] },
+  'contract-create': { required: [...COMMON, 'ownerId', 'identityNonce', 'protocolVersion', 'contract', 'signer'], optional: ['contractGroup', 'contractGroupMemberships'] },
   'contract-update': { required: [...COMMON, 'ownerId', 'contractId', 'identityContractNonce', 'version', 'protocolVersion', 'contract', 'signer'] },
   document: { required: [...COMMON, 'ownerId', 'contractId', 'identityContractNonce', 'document', 'signer'] },
   'credit-transfer': { required: [...COMMON, 'identityId', 'recipientId', 'amount', 'nonce', 'signer'] },
@@ -58,7 +119,7 @@ const SHAPES = {
 
 export function validateIntent(intent) {
   assert(isObj(intent) && Object.hasOwn(SHAPES, intent.type), `unknown intent type ${intent?.type}`);
-  exactly(intent, SHAPES[intent.type].required);
+  exactly(intent, SHAPES[intent.type].required, SHAPES[intent.type].optional);
   assert(isInt(intent.userFeeIncrease, 65535), 'bad userFeeIncrease');
   for (const f of ['identityId', 'ownerId', 'contractId', 'recipientId']) if (Object.hasOwn(intent, f)) assert(typeof intent[f] === 'string' && ID.test(intent[f]), `bad ${f}`);
   for (const f of ['revision', 'nonce', 'identityNonce', 'identityContractNonce', 'amount']) if (Object.hasOwn(intent, f)) assert(isUint(intent[f]), `bad ${f}`);
@@ -82,6 +143,7 @@ export function validateIntent(intent) {
     case 'contract-update':
       assert(isInt(intent.protocolVersion, 1000) && isObj(intent.contract) && isObj(intent.contract.documentSchemas), 'bad contract');
       if (intent.type === 'contract-update') assert(isInt(intent.version), 'bad version');
+      else checkContractGroups(intent);
       break;
     case 'document':
       exactly(intent.document, ['action', 'documentType'], ['properties', 'entropy', 'id', 'revision']);
@@ -149,6 +211,14 @@ function contractJson(intent, id, version) {
   return { ...rest, $formatVersion: '1', id, ownerId: intent.ownerId, version, config: config ?? DEFAULT_CONTRACT_CONFIG, documentSchemas };
 }
 
+function carriedGroups(t) {
+  const g = t.contractGroup;
+  return {
+    contractGroup: g ? { ...(g.admins?.length ? { admins: g.admins.map((a) => base58(Uint8Array.from(Object.values(a)))) } : {}), name: g.name, description: g.description } : null,
+    contractGroupMemberships: (t.contractGroupMemberships ?? []).map((ms) => ({ contractGroupId: base58(Uint8Array.from(Object.values(ms.contractGroupId))), member: ms.member })),
+  };
+}
+
 export async function buildTransition(intent, { popSignatures = {} } = {}) {
   const m = await sdkModule();
   validateIntent(intent);
@@ -180,9 +250,21 @@ export async function buildTransition(intent, { popSignatures = {} } = {}) {
       const nonce = BigInt(intent.identityNonce);
       const id = m.DataContract.generateId(intent.ownerId, nonce).toBase58();
       const dc = m.DataContract.fromJSON(contractJson(intent, id, 1), true, pv);
-      st = new m.DataContractCreateTransition(dc, nonce, pv).toStateTransition();
-      st.userFeeIncrease = fee;
+      const create = new m.DataContractCreateTransition(dc, nonce, pv);
       derived = { contractId: id };
+      const group = intent.contractGroup;
+      const memberships = intent.contractGroupMemberships;
+      if (group || memberships) {
+        assert(create.featureVersion === 1, `contract groups need a version 1 contract create (protocol 14 or later); protocol ${intent.protocolVersion} builds version ${create.featureVersion}`);
+        if (group) {
+          create.setContractGroup({ name: group.name, description: group.description });
+          derived.groupId = contractGroupId(intent.ownerId, nonce);
+        }
+        if (memberships) create.setContractGroupMemberships(memberships.map((ms) => ({ contractGroupId: unbase58(ms.contractGroupId), member: ms.member })));
+      }
+      assert(canonical(carriedGroups(create)) === canonical({ contractGroup: group ?? null, contractGroupMemberships: memberships ?? [] }), 'the SDK did not carry the contract group fields as given');
+      st = create.toStateTransition();
+      st.userFeeIncrease = fee;
       break;
     }
     case 'contract-update': {
@@ -273,7 +355,7 @@ export function describeIntent(intent) {
         ...intent.addKeys.map((k) => `  add key ${k.keyId}: ${k.purpose}/${k.securityLevel} BLS ${k.publicKey} (${k.slot})`),
         ...intent.disableKeyIds.map((id) => `  disable key ${id}`), ...fee];
     case 'contract-create':
-      return [`Register a data contract owned by ${intent.ownerId} (identity nonce ${intent.identityNonce})${signer}`, `  contract: ${json(intent.contract)}`, ...fee];
+      return [`Register a data contract owned by ${intent.ownerId} (identity nonce ${intent.identityNonce})${signer}`, ...contractGroupLines(intent).map((l) => `  ${l}`), `  contract: ${json(intent.contract)}`, ...fee];
     case 'contract-update':
       return [`Update contract ${intent.contractId} to version ${intent.version} (contract nonce ${intent.identityContractNonce})${signer}`, `  contract: ${json(intent.contract)}`, ...fee];
     case 'document':

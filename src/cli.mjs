@@ -36,15 +36,22 @@ An optional BIP39 passphrase comes from DTI_PASSPHRASE or --passphrase-file.
        (a journaled unused lock of the same amount is retried; --index N retries a lock found by dti fund locks)
 
   dti propose contract-create --schema FILE [--signer critical]
+       [--group-name NAME --group-description TEXT]   register a contract group, owned by the identity alone, no admins
+       [--join-group GROUP_ID|new,..]                 the whole contract joins these groups ("new": the group this create registers)
+  dti propose contract-create --plan FILE [--signer critical]
+       a contract plan pins the network, owner, nonce, protocol, contract, groups and the resulting ids;
+       refused unless the identity's next nonce and the rebuilt ids match it exactly
   dti propose contract-update --contract ID --schema FILE [--signer critical]
   dti propose document --contract ID --type T --action create|replace|delete [--data JSON] [--id DOC] [--signer high]
   dti propose transfer --to ID --amount CREDITS [--signer transfer]
   dti propose withdraw --to-address ADDR --amount CREDITS [--signer transfer]
   dti propose update-identity [--add CID/SLOT,..] [--disable KEYID,..] [--signer master]
        (all propose commands take [--identity ID] [--fee-increase N] [--note TEXT])
-  dti review PROPOSAL                          rebuild, decode and check a proposal
-  dti approve PROPOSAL [--yes] [--offline]     review, then contribute your signature share (mainnet: --confirm-mainnet)
+  dti review PROPOSAL [--plan FILE]            rebuild, decode and check a proposal (and that it matches a contract plan)
+  dti approve PROPOSAL [--yes] [--offline] [--plan FILE]
+                                               review, then contribute your signature share (mainnet: --confirm-mainnet)
        (--accept-new-keys: required when the proposal puts keys under a ceremony's control)
+       (--accept-contract-groups: required when a contract create registers or joins contract groups)
   dti reject PROPOSAL --reason TEXT
   dti execute PROPOSAL                         combine the shares and broadcast (mainnet: --confirm-mainnet)
 
@@ -63,6 +70,7 @@ const OPTIONS = {
   signer: { type: 'string' }, to: { type: 'string' }, 'to-address': { type: 'string' }, amount: { type: 'string' },
   add: { type: 'string' }, disable: { type: 'string' }, 'fee-increase': { type: 'string' }, note: { type: 'string' },
   reason: { type: 'string' }, port: { type: 'string' }, host: { type: 'string' }, dir: { type: 'string' },
+  plan: { type: 'string' }, 'group-name': { type: 'string' }, 'group-description': { type: 'string' }, 'join-group': { type: 'string' }, 'accept-contract-groups': { type: 'boolean' },
   'confirm-mainnet': { type: 'boolean' }, 'accept-new-keys': { type: 'boolean' }, 'mnemonic-file': { type: 'string' }, 'passphrase-file': { type: 'string' }, offline: { type: 'boolean' }, limits: { type: 'boolean' }, help: { type: 'boolean', short: 'h' },
 };
 
@@ -114,11 +122,26 @@ const confirmApproval = (yes) => async (report) => {
   for (const line of report.summary) console.error(`  ${line}`);
   console.error(`\nThe exact transition (${report.decoded?.action}):\n${JSON.stringify(report.decoded?.json, jsonReplacer, 2)}`);
   for (const a of report.attention) console.error(`\n  ATTENTION: ${a}`);
+  for (const g of report.contractGroups ?? []) console.error(`\n  CONTRACT GROUP: ${g}`);
   for (const w of report.warnings) console.error(`  warning: ${w}`);
   return yes || (await ask('Sign? [y/N] ')).toLowerCase() === 'y';
 };
 
 const list = (s) => (s ? s.split(',').map((x) => x.trim()).filter(Boolean) : []);
+const groupArgs = (v) => {
+  if ((v['group-name'] === undefined) !== (v['group-description'] === undefined)) throw new Error('a contract group needs both --group-name and --group-description');
+  return {
+    contractGroup: v['group-name'] !== undefined ? { name: v['group-name'], description: v['group-description'] } : undefined,
+    contractGroupMemberships: list(v['join-group']).map((contractGroupId) => ({ contractGroupId, member: 'contract' })),
+  };
+};
+const contractCreateArgs = (v) => {
+  if (v.plan) {
+    if (v.schema || v['group-name'] || v['group-description'] || v['join-group']) throw new Error('--plan carries the contract and its groups; leave out --schema and the group options');
+    return { plan: JSON.parse(readFile(v.plan)) };
+  }
+  return { contract: contractFromFile(v.schema), ...groupArgs(v) };
+};
 const contractFromFile = (file) => {
   const def = JSON.parse(readFile(file));
   return def.documentSchemas ? def : { documentSchemas: def };
@@ -185,7 +208,7 @@ export async function main(argv) {
       await s.sync();
       const c = { identityId: v.identity, userFeeIncrease: v['fee-increase'] ? Number(v['fee-increase']) : 0, note: v.note };
       switch (sub) {
-        case 'contract-create': return print(await s.prepare('contract-create', { ...c, signer: v.signer ?? 'critical', contract: contractFromFile(v.schema) }), true);
+        case 'contract-create': return print(await s.prepare('contract-create', { ...c, signer: v.signer ?? 'critical', ...contractCreateArgs(v) }), true);
         case 'contract-update': return print(await s.prepare('contract-update', { ...c, signer: v.signer ?? 'critical', contractId: v.contract, contract: contractFromFile(v.schema) }), true);
         case 'document': return print(await s.prepare('document', { ...c, signer: v.signer ?? 'high', contractId: v.contract, documentType: v.type, action: v.action, properties: v.data ? JSON.parse(v.data) : undefined, documentId: v.id }), true);
         case 'transfer': return print(await s.prepare('credit-transfer', { ...c, signer: v.signer ?? 'transfer', recipientId: v.to, amount: BigInt(v.amount) }), true);
@@ -195,8 +218,8 @@ export async function main(argv) {
       }
       break;
     }
-    case 'review': { const s = await session(v); return print(await s.review(sub, { online: !v.offline }), true); }
-    case 'approve': { const s = await session(v); return print(await s.approve(sub, { confirm: confirmApproval(v.yes), online: !v.offline, acknowledgeKeys: Boolean(v['accept-new-keys']), confirmMainnet: Boolean(v['confirm-mainnet']) }), true); }
+    case 'review': { const s = await session(v); return print(await s.review(sub, { online: !v.offline, plan: v.plan ? JSON.parse(readFile(v.plan)) : null }), true); }
+    case 'approve': { const s = await session(v); return print(await s.approve(sub, { confirm: confirmApproval(v.yes), online: !v.offline, acknowledgeKeys: Boolean(v['accept-new-keys']), acknowledgeGroups: Boolean(v['accept-contract-groups']), confirmMainnet: Boolean(v['confirm-mainnet']), plan: v.plan ? JSON.parse(readFile(v.plan)) : null }), true); }
     case 'reject': { const s = await session(v); return print(await s.reject(sub, v.reason ?? ''), true); }
     case 'execute': { const s = await session(v); return print(await s.execute(sub, { confirmMainnet: Boolean(v['confirm-mainnet']) }), true); }
     case 'relay': {
