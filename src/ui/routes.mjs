@@ -24,6 +24,7 @@ export function routes(session) {
     'GET /api/funding': async (b) => session.fundingBalance(b.network ?? 'testnet'),
     'POST /api/identity/create': async (b) => session.proposeIdentityCreate({ cid: b.cid, duffs: Number(b.duffs), newLock: b.newLock === true, confirmMainnet: b.confirmMainnet === true }),
     'POST /api/identity/topup': async (b) => session.topUp({ identityId: b.identityId, duffs: Number(b.duffs), confirmMainnet: b.confirmMainnet === true }),
+    'GET /api/topup-lock': async (b) => session.reusableTopUpLock(b.network ?? 'testnet', Number(b.duffs)),
     'GET /api/identity': async (b) => session.showIdentity(b.identityId),
     'POST /api/propose': async (b) => session.prepare(b.kind, b.args ?? {}),
     'GET /api/review': async (b) => session.review(b.id),

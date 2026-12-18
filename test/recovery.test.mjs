@@ -423,7 +423,7 @@ test('a rejected InstantSend top-up can retry once with the same outpoint and a 
   s.identity = () => ({ identityId, network: NET });
   let sends = 0;
   sdk.identities.fetch = async () => ({});
-  sdk.identities.balance = async () => sends === 2 ? 1000n : 0n;
+  sdk.identities.balance = async () => sends === 2 ? 250000000n : 0n;
   sdk.stateTransitions = { broadcastAndWait: async (st) => {
     if (++sends === 1) {
       chain.mine();
@@ -431,7 +431,7 @@ test('a rejected InstantSend top-up can retry once with the same outpoint and a 
     }
     assert.ok(Buffer.from(st.toBytes()).includes(Buffer.from(chain.sent[0].id, 'hex').reverse()));
   } };
-  assert.equal((await s.topUp({ identityId, duffs: 250000 })).balanceAfter, 1000n);
+  assert.equal((await s.topUp({ identityId, duffs: 250000 })).balanceAfter, 250000000n);
   assert.equal(sends, 2);
   assert.equal(chain.sent.length, 1);
 });

@@ -41,6 +41,7 @@ let funding = null;
 let picking = false;
 let newCeremony = false;
 let topping = false;
+let topUpError = null;
 let netStatus = null;
 let idInfo = null;
 let idLoading = false;
@@ -381,6 +382,11 @@ function nextKeys() {
   return [['master', 'AUTHENTICATION', 'MASTER'], ['critical', 'AUTHENTICATION', 'CRITICAL'], ['high', 'AUTHENTICATION', 'HIGH'], ['transfer', 'TRANSFER', 'CRITICAL']].map(([slot, purpose, securityLevel], i) => ({ slot, keyId: start + i, purpose, securityLevel }));
 }
 
+function oldKeys(c, id) {
+  const ours = new Set(Object.values(c?.keys ?? {}).map((k) => k.groupPublicKey));
+  return Object.values(id?.keys ?? {}).filter((k) => !k.disabled && Object.hasOwn(c?.keys ?? {}, k.slot) && !ours.has(k.publicKey));
+}
+
 function keysViewFor(c) {
   const list = members();
   if (!c || c.status === 'failed') {
@@ -399,12 +405,14 @@ function keysViewFor(c) {
   const label = (p) => (p.completed ? 'done' : p.revealed ? 'checking' : p.committed ? 'sharing' : p.accepted ? 'accepted' : 'not yet');
   const id = identity();
   const missing = done && id ? Object.values(c.keys ?? {}).filter((k) => !Object.values(id.keys).some((x) => x.publicKey === k.groupPublicKey)) : [];
+  const stale = done && id && !missing.length ? oldKeys(c, id) : [];
   return `<section class="step"${done ? ` data-cid-done="${esc(c.cid)}"` : ''}>
     <h2 class="step__title">${done ? 'The group keys are ready' : 'Making the group keys'}</h2>
     <p class="step__lede">${esc(c.label)}. ${c.threshold} of ${c.participants.length} members must sign anything the identity does.</p>
     ${seats(c.participants.map((p) => ({ ...p, me: p.index === c.myIndex })), { filled: (p) => (done ? true : p.accepted), label })}
     ${done && missing.length ? `<div class="dh-notice dh-notice--warn"><p><strong>These keys are not on the identity yet.</strong> Propose "Change keys" to add them; the same proposal can disable the old keys.</p><div class="dh-actions"><button class="dh-btn dh-btn--primary" data-action="rotate" data-cid="${esc(c.cid)}">Propose adding them</button></div></div>` : ''}
-    ${done ? `<div class="dh-actions">${missing.length ? '' : `<button class="dh-btn dh-btn--primary" data-action="view" data-view="${id ? 'proposals' : 'identity'}">${id ? 'Go to proposals' : 'Continue to the identity'}</button>`}${id && !readOnly() && !laterCeremony() ? '<button class="dh-btn" data-action="new-ceremony">Make new group keys</button>' : ''}</div>
+    ${stale.length ? `<div class="dh-notice dh-notice--warn"><p><strong>The old keys are still on the identity.</strong> Every key from this ceremony has been added, but ${stale.map((k) => `#${Number(k.keyId)}`).join(', ')} ${stale.length === 1 ? 'is' : 'are'} still enabled. Propose "Change keys" to disable ${stale.length === 1 ? 'it' : 'them'}.</p><div class="dh-actions"><button class="dh-btn dh-btn--primary" data-action="rotate" data-cid="${esc(c.cid)}">Disable the old keys</button></div></div>` : ''}
+    ${done ? `<div class="dh-actions">${missing.length ? '' : `<button class="dh-btn${stale.length ? '' : ' dh-btn--primary'}" data-action="view" data-view="${id ? 'proposals' : 'identity'}">${id ? 'Go to proposals' : 'Continue to the identity'}</button>`}${id && !readOnly() && !laterCeremony() ? '<button class="dh-btn" data-action="new-ceremony">Make new group keys</button>' : ''}</div>
       <details class="dh-disclosure" id="d-pubkeys"><summary><span>Group public keys</span></summary>${keyTable(Object.entries(c.keys ?? {}).map(([slot, k]) => ({ slot, ...k })))}</details>`
       : me && !me.accepted ? (readOnly() ? readOnlyNote() : '')
       : `<div class="waiting" role="status"><span class="dh-spin" aria-hidden="true"></span><p>${wait ? `Waiting for ${esc(names(wait.missing))} to ${esc(wait.what)}.` : 'Finishing.'} ${me ? 'Your part runs by itself while this page is open.' : ''}</p></div>${reminder(wait, c)}`}
@@ -466,6 +474,7 @@ function identityView() {
       </dl>
       ${(() => { const n = proposals().filter(canSign).length; return n ? `<div class="dh-notice dh-notice--warn pending"><p><strong>${n === 1 ? '1 proposal needs' : `${n} proposals need`} your signature.</strong></p><button class="dh-btn dh-btn--primary" data-action="view" data-view="proposals">Review ${n === 1 ? 'it' : 'them'}</button></div>` : ''; })()}
       <details class="dh-disclosure" id="id-keys"><summary><span>The identity's keys</span></summary>${keyTable(Object.values(id.keys))}</details>
+      ${topUpError ? `<div class="dh-notice dh-notice--error topup-error" role="alert"><p><strong>Adding funds failed.</strong> ${esc(topUpError)}</p><div class="dh-actions"><button class="dh-btn dh-btn--sm" data-action="copy" data-text="${esc(topUpError)}">Copy message</button><button class="dh-btn dh-btn--sm dh-btn--quiet" data-action="dismiss-topup-error">Dismiss</button></div></div>` : ''}
       ${topping && !readOnly() ? topUpForm(id) : ''}
       <div class="dh-actions">${proposals().some(canSign) || topping ? '' : '<button class="dh-btn dh-btn--primary" data-action="view" data-view="proposals">Go to proposals</button>'}${readOnly() || topping ? '' : '<button class="dh-btn" data-action="show-topup">Add funds</button>'}<button class="dh-btn" data-action="read-identity" data-id="${esc(id.identityId)}">Check on Platform</button></div>
     </section>`;
@@ -521,7 +530,7 @@ function topUpForm(id) {
       ${net === 'testnet' ? '<p><a class="dh-link" href="https://faucet.dashhq.org/?network=testnet" target="_blank" rel="noopener noreferrer">Get testnet DASH from the faucet ↗</a></p>' : ''}
       <div class="dh-field"><label class="dh-field__label" for="topup-amount">Amount to add</label>
         <div class="dh-input-group"><input class="dh-input" id="topup-amount" name="amount" inputmode="decimal" autocomplete="off" required><span class="dh-input-group__addon">${unit(net)}</span></div>
-        <p class="dh-field__help">At least 0.001 ${unit(net)}. A small network fee is added. ${lockHelp(net)} If the page closes first, the locked ${unit(net)} stays yours and can be added with the command-line tool and the same phrase: join this group with <code>dti room join</code>, find the lock with <code>dti fund locks --network ${esc(net)}</code>, then run <code>dti identity topup --identity ${esc(id.identityId)} --index N${net === 'mainnet' ? ' --confirm-mainnet' : ''}</code>.</p></div>
+        <p class="dh-field__help">At least 0.001 ${unit(net)}. A small network fee is added. ${lockHelp(net)} If the page closes first, the locked ${unit(net)} stays yours and can be added with the command-line tool and the same phrase: join this group with <code>dti room join ${esc(state.room)} --name YOUR_NAME_IN_THE_GROUP --relay ${esc(platform.hosted ? location.origin : state.relay ?? 'RELAY_URL')}</code> (add <code>--passphrase-file FILE</code> to each command if you use a BIP39 passphrase), find the lock with <code>dti fund locks --network ${esc(net)}</code>, then run <code>dti identity topup --identity ${esc(id.identityId)} --index N${net === 'mainnet' ? ' --confirm-mainnet' : ''}</code>.</p></div>
       <div class="dh-actions"><button class="dh-btn dh-btn--primary">Lock and add funds</button><button type="button" class="dh-btn dh-btn--quiet" data-action="cancel-topup">Cancel</button></div>
     </form>`;
 }
@@ -821,7 +830,14 @@ const lockHelp = (net) => net !== 'local'
 const LOCK_WAIT = 'Locking funds and checking for confirmation. Keep this page open.';
 const fund = (body) => act('Lock and propose the identity', () => api('POST', '/api/identity/create', body), { pending: LOCK_WAIT, done: 'Identity proposed. The others can sign it now.' });
 const topUp = (body) => act('Add funds', async () => {
-  const r = await api('POST', '/api/identity/topup', body);
+  topUpError = null;
+  let r;
+  try {
+    r = await api('POST', '/api/identity/topup', body);
+  } catch (e) {
+    topUpError = e.message;
+    throw new Error('the details stay on this page until you dismiss them');
+  }
   topping = false;
   idInfo = null;
   funding = null;
@@ -835,7 +851,7 @@ const broadcast = (id, mainnet = false) => act('Broadcast', async () => {
   return r;
 }, { pending: 'Combining the signatures and sending the transaction to Platform…', done: 'Done on Platform' });
 
-const enteredGroup = () => { verifiedGroup = null; view = null; picking = false; funding = null; newCeremony = false; topping = false; platform.invite = null; platform.inviteLabel = null; };
+const enteredGroup = () => { verifiedGroup = null; view = null; picking = false; funding = null; newCeremony = false; topping = false; topUpError = null; platform.invite = null; platform.inviteLabel = null; };
 
 function formData(form) {
   return Object.fromEntries(new FormData(form).entries());
@@ -866,7 +882,7 @@ async function importFile(file) {
   await act('Import group bundle', async () => api('POST', '/api/room/import', JSON.parse(await file.text())));
 }
 
-document.addEventListener('submit', (e) => {
+document.addEventListener('submit', async (e) => {
   const form = e.target.closest('form[data-form]');
   if (!form) return;
   e.preventDefault();
@@ -939,9 +955,10 @@ document.addEventListener('submit', (e) => {
       const network = identity()?.network;
       if (isMainnet(network)) {
         const expect = dashOfDuffs(duffs).replace(/,/g, '');
+        const reuse = await api('GET', '/api/topup-lock', { network, duffs }).catch(() => null);
         showDialog(`<header class="dlg__head"><h2 class="dlg__title">Add ${esc(expect)} DASH on Mainnet</h2></header>
-          <p class="dlg__lede">Your page builds an asset lock from your funding address, sends it, and adds it to the group's identity <code>${esc(form.dataset.id)}</code>. Nobody else needs to sign.</p>
-          ${mainnetGate(`This spends ${esc(expect)} DASH from your address, plus a small network fee.`, expect)}
+          <p class="dlg__lede">${reuse ? `Your page retries your earlier asset lock <code>${esc(short(reuse.txid, 16))}</code> of the same amount, which Platform has not taken yet, and adds it` : 'Your page builds an asset lock from your funding address, sends it, and adds it'} to the group's identity <code>${esc(form.dataset.id)}</code>. Nobody else needs to sign.</p>
+          ${mainnetGate(reuse ? `This adds ${esc(expect)} DASH that is already locked. Nothing new is spent from your address.` : `This spends ${esc(expect)} DASH from your address, plus a small network fee.`, expect)}
           <div class="dh-actions dh-actions--end dlg__foot"><button class="dh-btn" data-action="close">Not now</button><button class="dh-btn dh-btn--destructive" data-action="topup-confirmed" data-network="${esc(network)}" data-id="${esc(form.dataset.id)}" data-duffs="${duffs}" data-expect="${esc(expect)}">Lock real DASH</button></div>`);
         return;
       }
@@ -1003,6 +1020,7 @@ document.addEventListener('click', (e) => {
     case 'cancel-ceremony': newCeremony = false; render(); break;
     case 'show-topup': topping = true; if (!funding) loadFunding(); render(); break;
     case 'cancel-topup': topping = false; render(); break;
+    case 'dismiss-topup-error': topUpError = null; render(); break;
     case 'topup-confirmed':
       if (!gatePassed(b.dataset.expect, b.dataset.network)) break;
       dialog.close();
@@ -1018,8 +1036,7 @@ document.addEventListener('click', (e) => {
       const on = new Set(Object.values(identity()?.keys ?? {}).map((k) => k.publicKey));
       if (add && c) add.value = Object.entries(c.keys ?? {}).filter(([, k]) => !on.has(k.groupPublicKey)).map(([slot]) => `${c.cid}/${slot}`).join(', ');
       const off = $('#np-disableKeyIds');
-      const ours = new Set(Object.values(c?.keys ?? {}).map((k) => k.groupPublicKey));
-      if (off && c) off.value = Object.values(identity()?.keys ?? {}).filter((k) => !k.disabled && Object.hasOwn(c.keys ?? {}, k.slot) && !ours.has(k.publicKey)).map((k) => k.keyId).join(', ');
+      if (off && c) off.value = oldKeys(c, identity()).map((k) => k.keyId).join(', ');
       window.scrollTo({ top: 0 });
       break;
     }

@@ -27,6 +27,7 @@ export function attach(session) {
     'POST /api/fund/claim': base['POST /api/fund/claim'],
     'POST /api/identity/create': base['POST /api/identity/create'],
     'POST /api/identity/topup': base['POST /api/identity/topup'],
+    'GET /api/topup-lock': pinned('GET /api/topup-lock', { network: session.network }),
     'GET /api/identity': base['GET /api/identity'],
     'POST /api/propose': base['POST /api/propose'],
     'GET /api/review': base['GET /api/review'],
