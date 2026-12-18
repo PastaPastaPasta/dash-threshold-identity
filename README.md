@@ -47,6 +47,7 @@ dti execute PROPOSAL  # the funder: combines the shares, signs the asset-lock pr
 dti propose contract-create --schema examples/notes-v1.json
 dti propose contract-update --contract ID --schema examples/notes-v2.json
 dti propose document --contract ID --type note --action create --data '{"message":"hi"}'
+dti propose dpns-name --label alice     # the username alice.dash, as two proposals (see "Usernames")
 dti propose transfer --to IDENTITY --amount 1000000000
 dti propose withdraw --to-address yAddress --amount 5000000000
 dti propose update-identity --add CEREMONY/master,CEREMONY/critical --disable 0,1
@@ -93,6 +94,25 @@ A registration planned elsewhere can be reproduced exactly from a **contract pla
 
 `name` (a label) and `source` (`{"file", "sha256"}`, where the contract came from) are optional and informational; they become the proposal's note when no `--note` is given. `contractGroup` and `expected.groupId` go together, only on the create that registers the group. `member` is `"contract"`, `{"documentType": NAME}` or `{"token": POSITION}`. `expected.signableSha256` (optional) is the SHA-256 of the transition's signable bytes, which leave out the signing key id and the signature, so it does not depend on which key signs; it does depend on the fee increase, so a plan cannot be combined with `--fee-increase`. `dti propose contract-create --plan FILE` (or pasting the plan into the UI's contract field) refuses the plan unless it is for the identity's network and owner, its `identityNonce` is the identity's next nonce, its protocol is the one the network runs, and the rebuilt contract id, group id and signable hash equal `expected`. Signers can check a proposal against the same file with `dti review PROPOSAL --plan FILE` or `dti approve PROPOSAL --plan FILE`; the UI's review shows the signable hash to compare by eye.
 
+### Usernames
+
+`dti propose dpns-name --label NAME` (the UI's **New proposal → Register a username**) registers `NAME.dash` in Platform's name service (DPNS) for the identity. `--check` (the UI's **Check this name**) only reports what it would take.
+
+```sh
+dti propose dpns-name --label Alice --check   # valid? free? contested? what it costs; proposes nothing
+dti propose dpns-name --label Alice           # two proposals: step 1 (preorder) and step 2 (domain)
+dti approve STEP1; dti approve STEP2          # enough members sign both
+dti execute STEP1                             # broadcasts the preorder, then step 2 after it
+```
+
+- **One name, many spellings.** A name is 3 to 63 letters, digits and single hyphens. Platform stores and looks it up lowercase with `o` read as `0` and `i` and `l` as `1`, so `Alice.dash` is stored as `a11ce.dash` and nobody else can register `alice`, `ALICE` or `a1ice`. The proposal shows both spellings.
+- **Two steps.** Platform registers a name by a `preorder` document, which commits the identity to the name without showing it, and then the `domain` document, which names it and points it at the identity. Both are proposed at once, with consecutive DPNS contract nonces, and each is rebuilt from the name alone at review. On the DPNS contract mainnet and testnet run (v3, protocol 15) the preorder holds `sha256d(stored name)` and `sha256d(identity id ‖ stored name)`. There is no salt and nothing secret to keep between the steps: step 2 is linked to step 1 by the identity and the name, a copy of the preorder by anyone else is not valid for them, and a later preorder of the same name loses to the earlier one.
+- **Not stuck halfway.** A preorder expires an hour after it lands. So the preorder is broadcast only once step 2 has its signatures, and executing step 1 sends step 2 straight after it. If step 2 fails anyway, execute it again while the preorder lives, or propose the name again: a preorder with at least ten minutes left is reused and only step 2 is proposed; otherwise wait for it to expire.
+- **Contested names.** A stored name of 3 to 19 characters made only of `a-z`, `0`, `1` and `-` (for example `yappr`) is contested. Step 2 then does not register it: it enters the identity in a contest that masternodes vote on (about two weeks on Mainnet, 90 minutes on test networks), and the identity owns the name only if it wins. Step 2 pays the contest's fund, 0.1 DASH while the contest has fewer than 250 contenders, which is not returned. The check, the proposal and the review all say this, and the proposal states the most it pays.
+- **Checks before proposing and before each broadcast:** the name is valid and free (not registered, not tombstoned, not already contested by this identity), the identity's balance covers the fees and the fund, the network's DPNS contract is the one this tool builds for, and the signing key is a CRITICAL or HIGH authentication key (the default is HIGH, key 2).
+
+Measured on testnet: a preorder costs about 0.00016 DASH and a domain about 0.0005 to 0.0008 DASH in fees.
+
 The default ceremony makes four keys: MASTER (key 0, identity updates), CRITICAL (1, contracts), HIGH (2, documents) and TRANSFER (3, credit transfers and withdrawals). Pass `--keys FILE` for other layouts, such as a rotation ceremony with new key ids (see `examples/rotation-keys.json`).
 
 ### Changing members
@@ -111,7 +131,7 @@ It covers rooms and bundles, fingerprints, ceremonies (including a new one for a
 
 `web/` builds the same UI into a page that runs entirely in the browser, with the relay on the same origin, deployed at https://multisig.dashhq.org. It works on Testnet, devnets and a Local dashmate network; Mainnet writes are on (signed off 2026-11-23), behind a typed confirmation before every spend or signature. The seed phrase stays in the tab's memory. See [docs/HOSTED.md](docs/HOSTED.md) for how it reuses `src/`, the network checks and the risks of serving it from a public domain.
 
-The build is reproducible. Every served file except `index.html` is listed with its SHA-256 in `build-manifest.txt`; `index.html` carries that manifest's hash (the bundle hash, shown on the page), so the hash of `index.html` covers the whole site. Page hash of this commit: `4dafd2c1ea83b47c5fc44158fc142968ce7c20404c7bc6827dab9cab7bb04d43`. To check that the live site serves exactly this source, see [docs/VERIFY.md](docs/VERIFY.md). What a mainnet build would need is in [docs/MAINNET-SIGNOFF.md](docs/MAINNET-SIGNOFF.md).
+The build is reproducible. Every served file except `index.html` is listed with its SHA-256 in `build-manifest.txt`; `index.html` carries that manifest's hash (the bundle hash, shown on the page), so the hash of `index.html` covers the whole site. Page hash of this commit: `84fec476391db66f6a4cb80d46a4fb68b40ec2b7e62a3c51c5a1ea54120c03b0`. To check that the live site serves exactly this source, see [docs/VERIFY.md](docs/VERIFY.md). What a mainnet build would need is in [docs/MAINNET-SIGNOFF.md](docs/MAINNET-SIGNOFF.md).
 
 ## The relay
 

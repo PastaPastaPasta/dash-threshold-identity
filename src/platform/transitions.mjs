@@ -3,8 +3,9 @@ import { sdkModule, protocolVersionOf } from './sdk.mjs';
 import { sha256 } from '@noble/hashes/sha2.js';
 import { concatBytes, utf8ToBytes } from '@noble/hashes/utils.js';
 import { hex, unhex, assert, toPlain, isHex, canonical, base58, unbase58 } from '../util.mjs';
+import { DPNS_CONTRACT_ID, DPNS_PARENT, DPNS_STEPS, CONTESTED_INDEX, isValidLabel, isContestedLabel, normalizeLabel, fullName, preorderHashes, dpnsDocument, contestLines } from './dpns.mjs';
 
-export const INTENT_TYPES = ['identity-create', 'identity-update', 'contract-create', 'contract-update', 'document', 'credit-transfer', 'credit-withdrawal'];
+export const INTENT_TYPES = ['identity-create', 'identity-update', 'contract-create', 'contract-update', 'document', 'dpns-name', 'credit-transfer', 'credit-withdrawal'];
 
 export const DEFAULT_CONTRACT_CONFIG = {
   $formatVersion: '1',
@@ -113,6 +114,7 @@ const SHAPES = {
   'contract-create': { required: [...COMMON, 'ownerId', 'identityNonce', 'protocolVersion', 'contract', 'signer'], optional: ['contractGroup', 'contractGroupMemberships'] },
   'contract-update': { required: [...COMMON, 'ownerId', 'contractId', 'identityContractNonce', 'version', 'protocolVersion', 'contract', 'signer'] },
   document: { required: [...COMMON, 'ownerId', 'contractId', 'identityContractNonce', 'document', 'signer'] },
+  'dpns-name': { required: [...COMMON, 'ownerId', 'contractId', 'identityContractNonce', 'step', 'label', 'entropy', 'signer'], optional: ['contestFund'] },
   'credit-transfer': { required: [...COMMON, 'identityId', 'recipientId', 'amount', 'nonce', 'signer'] },
   'credit-withdrawal': { required: [...COMMON, 'identityId', 'amount', 'coreFeePerByte', 'pooling', 'outputAddress', 'outputPubKeyHash', 'nonce', 'signer'] },
 };
@@ -151,6 +153,16 @@ export function validateIntent(intent) {
       if (intent.document.action !== 'create') assert(typeof intent.document.id === 'string' && ID.test(intent.document.id), 'bad document id');
       if (intent.document.properties !== undefined) assert(isObj(intent.document.properties), 'bad document properties');
       break;
+    case 'dpns-name': {
+      assert(intent.contractId === DPNS_CONTRACT_ID, `a name is registered in the DPNS contract ${DPNS_CONTRACT_ID}`);
+      assert(DPNS_STEPS.includes(intent.step), 'bad step: a name is registered by a preorder, then a domain');
+      assert(isValidLabel(intent.label), 'bad label: 3 to 63 letters, digits and single hyphens, not starting or ending with a hyphen');
+      assert(unbase58(intent.ownerId).length === 32 && isHex(intent.entropy, 32) && BigInt(intent.identityContractNonce) > 0n, 'bad name registration');
+      const funded = intent.step === 'domain' && isContestedLabel(intent.label);
+      assert((intent.contestFund !== undefined) === funded, funded ? 'a contested name must state the most it pays into its contest (contestFund)' : 'contestFund only goes with the domain step of a contested name');
+      if (funded) assert(isUint(intent.contestFund) && BigInt(intent.contestFund) > 0n && BigInt(intent.contestFund) <= BigInt(Number.MAX_SAFE_INTEGER), 'bad contestFund');
+      break;
+    }
     case 'credit-withdrawal':
       assert(isInt(intent.coreFeePerByte, 1 << 20) && typeof intent.pooling === 'string' && typeof intent.outputAddress === 'string' && isHex(intent.outputPubKeyHash, 20), 'bad withdrawal');
       break;
@@ -183,6 +195,7 @@ export function expectedLevels(intent) {
     case 'contract-create': return { purposes: ['AUTHENTICATION'], levels: ['CRITICAL', 'HIGH'] };
     case 'contract-update': return { purposes: ['AUTHENTICATION'], levels: ['CRITICAL'] };
     case 'document': return { purposes: ['AUTHENTICATION'], levels: ['CRITICAL', 'HIGH', 'MEDIUM'] };
+    case 'dpns-name': return { purposes: ['AUTHENTICATION'], levels: ['CRITICAL', 'HIGH'] };
     case 'credit-transfer': return { purposes: ['TRANSFER'], levels: ['CRITICAL'] };
     case 'credit-withdrawal': return { purposes: ['TRANSFER'], levels: ['CRITICAL'] };
     default: return null;
@@ -296,6 +309,28 @@ export async function buildTransition(intent, { popSignatures = {} } = {}) {
       st = batch.toStateTransition();
       break;
     }
+    case 'dpns-name': {
+      const { label, step } = intent;
+      assert(m.WasmSdk.dpnsIsValidUsername(label) && m.WasmSdk.dpnsConvertToHomographSafe(label) === normalizeLabel(label) && m.WasmSdk.dpnsIsContestedUsername(label) === isContestedLabel(label), `the SDK reads the name ${label} differently than this tool`);
+      const fund = intent.contestFund === undefined ? null : BigInt(intent.contestFund);
+      const transition = new m.DocumentCreateTransition({
+        document: dpnsDocument(m, intent), identityContractNonce: BigInt(intent.identityContractNonce),
+        ...(fund === null ? {} : { prefundedVotingBalance: new m.PrefundedVotingBalance({ indexName: CONTESTED_INDEX, credits: fund }) }),
+      });
+      const batch = m.BatchTransition.fromBatchedTransitions([new m.BatchedTransition(transition.toDocumentTransition())], intent.ownerId, fee);
+      const { $id, $type, $dataContractId, $action, $identityContractNonce, $entropy, $prefundedVotingBalance, $tokenPaymentInfo, ...carried } = toPlain(batch.toJSON()).transitions[0];
+      const b64 = (bytes) => btoa(String.fromCharCode(...bytes));
+      const hashes = preorderHashes(intent.ownerId, label);
+      const expected = step === 'preorder'
+        ? { nameHash: b64(hashes.nameHash), ownerNameHash: b64(hashes.ownerNameHash) }
+        : { label, normalizedLabel: normalizeLabel(label), parentDomainName: DPNS_PARENT, normalizedParentDomainName: DPNS_PARENT, records: { identity: b64(unbase58(intent.ownerId)) }, subdomainRules: { allowSubdomains: false } };
+      const fields = Object.fromEntries(Object.entries(carried).filter(([k]) => !k.startsWith('$')));
+      assert($type === step && $dataContractId === DPNS_CONTRACT_ID && $action === 'create' && canonical(fields) === canonical(expected)
+        && canonical($prefundedVotingBalance ?? null) === canonical(fund === null ? null : [CONTESTED_INDEX, Number(fund)]), 'the SDK did not carry the name registration as given');
+      derived = { documentId: $id };
+      st = batch.toStateTransition();
+      break;
+    }
     case 'credit-transfer': {
       st = m.IdentityCreditTransfer.fromObject({
         $formatVersion: '0', identityId: intent.identityId, recipientId: intent.recipientId, amount: BigInt(intent.amount), nonce: BigInt(intent.nonce),
@@ -361,6 +396,16 @@ export function describeIntent(intent) {
     case 'document':
       return [`${intent.document.action} a "${intent.document.documentType}" document in contract ${intent.contractId}${intent.document.id ? ` (id ${intent.document.id})` : ''}${signer}`,
         ...(intent.document.properties ? [`  properties: ${json(intent.document.properties)}`] : []), ...fee];
+    case 'dpns-name': {
+      const first = intent.step === 'preorder';
+      const stored = normalizeLabel(intent.label);
+      return [`Register username ${fullName(intent.label)} for identity ${intent.ownerId} (step ${first ? '1 of 2: preorder' : '2 of 2: domain'}, DPNS contract nonce ${intent.identityContractNonce})${signer}`,
+        ...(stored === intent.label ? [] : [`  stored and looked up as ${fullName(stored)}: lowercase, with o read as 0 and i and l as 1, so ${fullName(intent.label)} and every other spelling of ${fullName(stored)} are one name`]),
+        first
+          ? `  step 1 commits the identity to the name without showing it: a preorder holding sha256d of the name and of the identity with the name. It registers nothing by itself and expires an hour after it lands`
+          : `  step 2 names ${fullName(intent.label)} and points it at identity ${intent.ownerId}; Platform accepts it only while this identity's preorder of the same name (step 1) is on chain, at least one block old, and uses that preorder up`,
+        ...contestLines(intent).map((l) => `  ${l}`), ...fee];
+    }
     case 'credit-transfer':
       return [`Transfer ${intent.amount} credits from ${intent.identityId} to ${intent.recipientId} (nonce ${intent.nonce})${signer}`, ...fee];
     case 'credit-withdrawal':

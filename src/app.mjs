@@ -5,8 +5,9 @@ import { DEFAULT_KEYS, participantIndex } from './ceremony.mjs';
 import { openRoom, loadRoom, addMessages, journal } from './store.mjs';
 import { envelopeId } from './envelope.mjs';
 import { sync as relaySync, push } from './relay/client.mjs';
-import { connect, retry, errorText } from './platform/sdk.mjs';
-import { makeProposalBody, reviewProposal, signedTransition, contractGroupChecks } from './proposals.mjs';
+import { connect, retry, errorText, sdkModule } from './platform/sdk.mjs';
+import { makeProposalBody, reviewProposal, signedTransition, contractGroupChecks, dpnsChecks } from './proposals.mjs';
+import { DPNS_CONTRACT_ID, DPNS_STEPS, DPNS_FEE_ALLOWANCE, RESUME_MARGIN_MS, bareLabel, isValidLabel, normalizeLabel, fullName, dashOf, dpnsState, dpnsProblems, dpnsPartner, contendersOf, contestLines } from './platform/dpns.mjs';
 import { readPlan, planIntent, planProblems, planNote } from './plan.mjs';
 import { describeIntent, contractGroupId } from './platform/transitions.mjs';
 import * as core from './platform/core.mjs';
@@ -57,6 +58,9 @@ async function observed(sdk, intent, derived) {
       const contract = await sdk.contracts.fetch(intent.contractId);
       return Boolean(contract) && Number(contract.version) >= Number(intent.version);
     }
+    case 'dpns-name':
+      if (await sdk.documents.get(DPNS_CONTRACT_ID, intent.step, derived.documentId)) return true;
+      return intent.contestFund !== undefined && (await contendersOf(sdk, intent.label)).includes(intent.ownerId);
     case 'document': {
       const d = intent.document;
       const doc = await sdk.documents.get(intent.contractId, d.documentType, derived.documentId);
@@ -562,6 +566,8 @@ export class Session {
         intent = { type: kind, ...base, ownerId: id.identityId, contractId: args.contractId, identityContractNonce: String(cnonce + 1n), document, signer };
         break;
       }
+      case 'dpns-name':
+        return this.proposeName(id, ctx, signer ?? this.signerFor(id, 'high'), args, base);
       case 'credit-transfer':
         assert(typeof args.recipientId === 'string' && /^[1-9A-HJ-NP-Za-km-z]{42,44}$/.test(args.recipientId), 'the recipient is not an identity id');
         assert(args.recipientId !== id.identityId, 'the recipient is this identity itself');
@@ -601,6 +607,71 @@ export class Session {
       const problems = plan ? planProblems(plan, body) : [];
       assert(!problems.length, `refusing to propose: the result does not match the contract plan: ${problems.join('; ')}`);
     });
+  }
+
+  // What registering a name would take, read from Platform: nothing is proposed.
+  async nameReport(id, sdk, given) {
+    const label = bareLabel(given);
+    const owner = id.identityId;
+    const name = fullName(label);
+    assert(isValidLabel(label), `"${label}" is not a name Platform accepts: use 3 to 63 letters, digits and single hyphens, not starting or ending with a hyphen`);
+    const st = await dpnsState(sdk, await sdkModule(), { ownerId: owner, label });
+    const left = st.preorder ? st.preorder.expiresAt - st.now : 0;
+    const steps = st.preorder ? ['domain'] : DPNS_STEPS;
+    const contestFund = st.fundToJoin === null ? undefined : String(st.fundToJoin);
+    const needs = DPNS_FEE_ALLOWANCE * BigInt(steps.length) + (st.fundToJoin ?? 0n);
+    const problems = [...new Set(steps.flatMap((step) => dpnsProblems({ ownerId: owner, label, step, ...(step === 'domain' ? { contestFund } : {}) }, { ...st, balance: needs })))];
+    if (st.preorder && left < RESUME_MARGIN_MS) problems.push(`this identity's earlier preorder of ${name} (${st.preorder.id}) expires in ${Math.max(0, Math.round(left / 60000))} minutes, too soon to collect signatures for the name; propose it again once that preorder is gone`);
+    if (st.balance < needs) problems.push(`the identity holds ${st.balance} credits (${dashOf(st.balance)} DASH); registering ${name} needs about ${needs} (${dashOf(needs)} DASH); add funds first`);
+    const stored = fullName(normalizeLabel(label));
+    return {
+      name, storedAs: stored, contested: st.fundToJoin !== null, ...(contestFund ? { contestFund, contenders: st.contenders.length } : {}),
+      available: st.available && !problems.length, steps, needs, balance: st.balance, resumedPreorder: st.preorder?.id ?? null, problems,
+      lines: [
+        ...(stored === name ? [] : [`stored and looked up as ${stored}: lowercase, with o read as 0 and i and l as 1`]),
+        ...contestLines({ label, contestFund }),
+        ...(contestFund ? [`the contest for ${name} has ${st.contenders.length} contender${st.contenders.length === 1 ? '' : 's'} now`] : []),
+        st.preorder ? `this identity's preorder of ${name} is already on chain, so only step 2 (the domain) is proposed` : 'two proposals are made: step 1 (a preorder) and step 2 (the domain). Sign both; broadcasting step 1 sends step 2 after it',
+        `needs about ${needs} credits (${dashOf(needs)} DASH) with fees; the identity holds ${dashOf(st.balance)} DASH`,
+      ],
+    };
+  }
+
+  async checkName({ identityId, label }) {
+    await this.sync();
+    const id = this.identity(identityId);
+    return this.nameReport(id, await this.sdk(id.network), label);
+  }
+
+  async proposeName(id, ctx, signer, args, base) {
+    const key = id.keys[signer.keyId];
+    assert(key?.purpose === 'AUTHENTICATION' && ['CRITICAL', 'HIGH'].includes(key.securityLevel), `the DPNS contract takes a CRITICAL or HIGH authentication key, and key ${signer.keyId} (${signer.slot}) is ${key?.purpose}/${key?.securityLevel}`);
+    const report = await this.nameReport(id, ctx.sdk, args.label);
+    assert(!report.problems.length, report.problems.join('; '));
+    const owner = id.identityId;
+    const label = bareLabel(args.label);
+    const cnonce = (await retry(() => ctx.sdk.identities.contractNonce(owner, DPNS_CONTRACT_ID))) ?? 0n;
+    const proposals = [];
+    for (const [i, step] of report.steps.entries()) {
+      const nonce = String(cnonce + 1n + BigInt(i));
+      const intent = {
+        type: 'dpns-name', ...base, ownerId: owner, contractId: DPNS_CONTRACT_ID, identityContractNonce: nonce, step, label,
+        entropy: hex(kdf(this.seed, 'dpns/entropy', [owner, nonce, step, label])),
+        ...(step === 'domain' && report.contestFund ? { contestFund: report.contestFund } : {}), signer,
+      };
+      proposals.push({ step, ...(await this.propose(id.network, intent, args.note || '')) });
+    }
+    return { id: proposals[0].id, ...report, proposals };
+  }
+
+  async nameReady(sdk, s, p) {
+    const intent = p.body.intent;
+    if (intent.step === 'preorder') {
+      const next = dpnsPartner(s.proposals, intent);
+      assert(next && next.status !== 'collecting', `not sent: step 2 of ${fullName(intent.label)} ${next ? `(proposal ${next.id.slice(0, 12)}) is still collecting signatures` : 'has not been proposed in this group'}. The preorder expires an hour after it lands, so it is broadcast only once step 2 is signed and can follow it`);
+    }
+    const { problems } = await dpnsChecks(sdk, s, intent, { broadcasting: true, documentId: p.body.derived?.documentId });
+    assert(!problems.length, `not sent: ${problems.join('; ')}`);
   }
 
   async checkAmount(ctx, identityId, amount) {
@@ -681,6 +752,7 @@ export class Session {
             : 'nothing was sent now, because this transaction\'s nonce is already used on Platform and it can no longer apply, and Platform did not say what became of it. Either an earlier attempt to send it went through, or it was refused when it ran, or another transaction used the nonce. Try again in a minute, or check the recipient, before proposing it again.', out.unknown);
       }
     } else {
+      if (intent.type === 'dpns-name') await this.nameReady(sdk, s, p);
       const out = await settle(sdk, built.st, seen, { ...timing, needsAnswer });
       if (out.landed) result = { ok: true, stHash, confirmed: true };
       else if (out.refused) result = { ok: false, stHash, error: errorText(out.refused) };
@@ -708,7 +780,12 @@ export class Session {
     } else if (!result.ok && !result.unknown && intent.type === 'identity-create') result.error = `${result.error} (asset lock ${intent.assetLockProof.txid}:${intent.assetLockProof.vout}; if Platform keeps refusing it, propose again with a new lock)`;
     result.signers = Object.fromEntries(Object.entries(signatures).map(([k, v]) => [k, v.signers]));
     await this.post([participant.recordBroadcast(this.keys, this.data.room, p.id, result)]);
-    return { id: p.id, ...result, derived: p.body.derived };
+    const out = { id: p.id, ...result, derived: p.body.derived };
+    if (intent.type === 'dpns-name' && intent.step === 'preorder' && result.ok) {
+      const next = dpnsPartner(this.state().proposals, intent);
+      if (next?.status === 'ready') out.next = await this.execute(next.id, { confirmMainnet }).catch((e) => ({ id: next.id, ok: false, error: errorText(e) }));
+    }
+    return out;
   }
 
   reusableTopUpLock(network, duffs) {

@@ -25,6 +25,7 @@ const KINDS = {
   'credit-transfer': { title: 'Send credits', desc: 'Move credits to another identity.', slot: 'transfer' },
   'credit-withdrawal': { title: 'Withdraw to Core', desc: 'Turn credits back into DASH at a Core address.', slot: 'transfer' },
   document: { title: 'Write a document', desc: 'Create, replace or delete a document in a data contract.', slot: 'high' },
+  'dpns-name': { title: 'Register a username', desc: 'Give the identity a name ending in .dash.', slot: 'high' },
   'contract-create': { title: 'Register a data contract', desc: 'Publish a new contract owned by the group.', slot: 'critical' },
   'contract-update': { title: 'Update a data contract', desc: "Change one of the group's contracts.", slot: 'critical' },
   'identity-update': { title: 'Change keys', desc: 'Add keys from another key ceremony or disable old ones.', slot: 'master' },
@@ -36,6 +37,7 @@ let view = null;
 let busy = null;
 let lastHtml = '';
 let kind = 'credit-transfer';
+let nameCheck = null;
 let picked = true;
 let funding = null;
 let picking = false;
@@ -562,14 +564,17 @@ function proposalCard(p, { focus = false } = {}) {
   });
   const first = reqs[0];
   const failed = refused(p);
-  const execute = !readOnly() && p.status === 'ready' && !replaced(p) && (p.type !== 'identity-create' || p.proposer === mine?.name);
+  const held = p.status === 'ready' && !replaced(p) ? heldBack(p) : '';
+  const execute = !readOnly() && p.status === 'ready' && !replaced(p) && !held && (p.type !== 'identity-create' || p.proposer === mine?.name);
   return `<article class="proposal proposal--${esc(p.status)}${focus ? ' proposal--focus' : ''}">
     <header class="proposal__head">
-      <h3 class="proposal__title">${esc(titleOf(p.type))}</h3>
+      <h3 class="proposal__title">${esc(titleOf(p.type))}${esc(nameTag(p.intent))}</h3>
       ${statusBadge(p)}
     </header>
     <p class="proposal__meta">Proposed by ${esc(p.proposer)} ${esc(ago(p.at))}${p.note ? `. ${esc(p.note)}` : ''}</p>
     ${facts(p.intent, { derived: p.derived }) || `<ul class="proposal__summary">${p.summary.map((l) => `<li>${esc(l)}</li>`).join('')}</ul>`}
+    ${p.type === 'dpns-name' ? `<ul class="proposal__summary">${p.summary.slice(1).map((l) => `<li>${esc(l)}</li>`).join('')}</ul>` : ''}
+    ${held ? `<p class="note">${esc(held)}</p>` : ''}
     ${first ? seats(first.people, { threshold: first.r.threshold, done: p.status === 'executed', refused: p.status === 'ready' && refused(p) && (unconfirmed(p) ? 'unconfirmed' : true), filled: (x) => first.r.approvals.includes(x.index), label: (x) => (first.r.approvals.includes(x.index) ? 'signed' : '') }) : ''}
     ${reqs.length > 1 && p.status !== 'executed' ? `<p class="note">Needs signatures for ${reqs.length} keys; the count above is for the ${esc(SLOT_NAMES[first.r.slot] ?? first.r.slot)}.</p>` : ''}
     ${p.rejections.map((r) => `<p class="dh-notice dh-notice--warn">${esc(r.by)} rejected it: ${esc(r.reason || 'no reason given')}</p>`).join('')}
@@ -578,7 +583,7 @@ function proposalCard(p, { focus = false } = {}) {
     ${replaced(p) ? '<p class="note">Another proposal with the same nonce went through first, so this one can no longer be sent. Propose it again if it is still needed.</p>' : p.status === 'executed' ? '' : p.broadcasts.filter((b) => !b.ok).slice(-1).map((b) => `<div class="dh-notice dh-notice--${b.unknown ? 'warn' : 'error'}"><p>${b.unknown ? `<strong>Outcome unknown.</strong> ${esc(b.by)} tried to send it: ${esc(String(b.error).replace(/^Outcome unknown: /, '').split(' Last error from Platform: ')[0].slice(0, 500))}` : `${esc(b.by)} tried to send it, and Platform refused: ${esc(plainError(b.error))}`}</p><details id="d-err-${esc(p.id.slice(0, 16))}"><summary>What Platform said</summary><pre>${esc(b.error)}</pre></details></div>`).join('')}
     <div class="dh-actions">
       ${sign ? `<button class="dh-btn dh-btn--primary" data-action="review" data-id="${esc(p.id)}" data-sign="1">Review and sign</button>` : ''}
-      ${execute ? `<button class="dh-btn${failed ? '' : ' dh-btn--primary'}" data-action="execute" data-id="${esc(p.id)}">${failed ? 'Try sending again' : p.type === 'identity-create' ? 'Create the identity' : 'Broadcast to Platform'}</button>` : ''}
+      ${execute ? `<button class="dh-btn${failed ? '' : ' dh-btn--primary'}" data-action="execute" data-id="${esc(p.id)}">${failed ? 'Try sending again' : p.type === 'identity-create' ? 'Create the identity' : p.intent?.step === 'preorder' && otherStep(p)?.status === 'ready' ? 'Broadcast both steps' : 'Broadcast to Platform'}</button>` : ''}
       ${!sign ? `<button class="dh-btn" data-action="review" data-id="${esc(p.id)}">View details</button>` : ''}
       ${p.status === 'ready' && !execute ? `<p class="note">Enough members signed. ${esc(p.proposer)} creates the identity, since they funded it.</p>` : ''}
     </div>
@@ -616,6 +621,10 @@ function factsOf(intent, { full = false, derived = null } = {}) {
       if (intent.document?.id) rows.push(['Document', `<code class="wrap">${esc(intent.document.id)}</code>`]);
       if (full && intent.document?.properties) rows.push(['Fields', `<pre>${esc(JSON.stringify(intent.document.properties, null, 2))}</pre>`]);
       break;
+    case 'dpns-name':
+      rows.push(['Username', `<strong>${esc(intent.label)}.dash</strong>`], ['Step', intent.step === 'preorder' ? '1 of 2: the preorder, which commits the identity to the name without showing it' : '2 of 2: the domain, which names it and points it at the identity'], ['For identity', idLabel(intent.ownerId)]);
+      if (intent.contestFund !== undefined) rows.push(['Contested', `Masternodes vote on who gets this name. This step pays the contest's fund, at most ${creditsLine(intent.contestFund)}, which is not returned.`]);
+      break;
     case 'contract-create':
     case 'contract-update':
       rows.push(['Owner', idLabel(intent.ownerId)]);
@@ -635,6 +644,7 @@ function factsOf(intent, { full = false, derived = null } = {}) {
   const made = (field, label) => { if (typeof derived?.[field] === 'string' && !intent[field]) rows.push([label, `<code class="wrap" data-derived="${field}">${esc(derived[field])}</code> <button class="dh-btn dh-btn--sm" data-action="copy" data-text="${esc(derived[field])}">Copy</button>`]); };
   if (intent.type === 'contract-create') made('contractId', 'New contract');
   if (intent.type === 'document' && intent.document?.action === 'create') made('documentId', 'New document');
+  if (intent.type === 'dpns-name' && full) made('documentId', 'New document');
   if (key) rows.push(['Signing key', key]);
   if (full && (intent.nonce ?? intent.identityContractNonce ?? intent.identityNonce)) rows.push(['Nonce', esc(intent.nonce ?? intent.identityContractNonce ?? intent.identityNonce)]);
   return rows.length ? `<dl class="dh-kv dh-kv--ruled facts">${rows.map(([k, v]) => `<dt>${esc(k)}</dt><dd>${v}</dd>`).join('')}</dl>` : '';
@@ -649,6 +659,19 @@ function plainError(text) {
 }
 
 const titleOf = (type) => KINDS[type]?.title ?? (type === 'identity-create' ? 'Create the identity' : type);
+const nameTag = (i) => (i?.type === 'dpns-name' && typeof i.label === 'string' ? `: ${i.label}.dash, step ${i.step === 'preorder' ? 1 : 2} of 2` : '');
+const stepNonce = (p) => big(p.intent?.identityContractNonce) ?? 0n;
+const otherStep = (p) => (p.type !== 'dpns-name' ? null : proposals().filter((q) => q.id !== p.id && q.type === 'dpns-name' && ['collecting', 'ready', 'executed'].includes(q.status) && q.intent?.ownerId === p.intent?.ownerId && q.intent?.label === p.intent?.label && q.intent?.step !== p.intent?.step
+  && (p.intent?.step === 'preorder' ? stepNonce(q) > stepNonce(p) : stepNonce(q) < stepNonce(p))).sort((a, b) => ['executed', 'ready', 'collecting'].indexOf(a.status) - ['executed', 'ready', 'collecting'].indexOf(b.status)).at(0) ?? null);
+function heldBack(p) {
+  if (p.type !== 'dpns-name') return '';
+  const other = otherStep(p);
+  if (p.intent.step === 'preorder') {
+    if (!other) return 'There is no step 2 for this name in the group. A preorder alone registers nothing, so it is not broadcast; propose the name again.';
+    return other.status === 'collecting' ? 'Step 2 still needs signatures. The preorder expires an hour after it lands, so it is broadcast only once step 2 is signed and can follow it.' : '';
+  }
+  return other && other.status !== 'executed' ? 'Broadcast step 1. It sends this step after it, one block later.' : '';
+}
 const refused = (p) => p.broadcasts.some((b) => !b.ok);
 const unconfirmed = (p) => p.broadcasts.filter((b) => !b.ok).at(-1)?.unknown === true;
 const nonceOf = (i) => (i?.nonce ?? i?.identityNonce) !== undefined ? `identity|${i.identityId ?? i.ownerId}|${i.nonce ?? i.identityNonce}` : i?.identityContractNonce !== undefined ? `contract|${i.ownerId}|${i.contractId}|${i.identityContractNonce}` : null;
@@ -656,7 +679,7 @@ const replaced = (p) => ['ready', 'collecting'].includes(p.status) && nonceOf(p.
 
 function doneRow(p) {
   const f = typeof p.intent?.amount === 'string' ? ` ${dashOfCredits(p.intent.amount)} ${platform.unit ?? unit(identity()?.network)}` : '';
-  return `<details class="done-row" id="done-${esc(p.id.slice(0, 16))}"><summary><span class="done-row__title">${esc(titleOf(p.type))}${esc(f)}</span><span class="muted">${esc(ago(p.at))}, proposed by ${esc(p.proposer)}</span>${replaced(p) ? '<span class="dh-badge dh-badge--outline">replaced, not sent</span>' : '<span class="dh-badge dh-badge--good">done</span>'}<span class="done-row__to muted">${p.intent?.recipientId ? `to ${esc(short(p.intent.recipientId, 10))}` : p.intent?.outputAddress ? `to ${esc(short(p.intent.outputAddress, 10))}` : ''}</span></summary>${proposalCard(p)}</details>`;
+  return `<details class="done-row" id="done-${esc(p.id.slice(0, 16))}"><summary><span class="done-row__title">${esc(titleOf(p.type))}${esc(nameTag(p.intent))}${esc(f)}</span><span class="muted">${esc(ago(p.at))}, proposed by ${esc(p.proposer)}</span>${replaced(p) ? '<span class="dh-badge dh-badge--outline">replaced, not sent</span>' : '<span class="dh-badge dh-badge--good">done</span>'}<span class="done-row__to muted">${p.intent?.recipientId ? `to ${esc(short(p.intent.recipientId, 10))}` : p.intent?.outputAddress ? `to ${esc(short(p.intent.outputAddress, 10))}` : ''}</span></summary>${proposalCard(p)}</details>`;
 }
 
 function statusBadge(p) {
@@ -717,6 +740,14 @@ function groupArgs(f, plan) {
   return { contractGroup: register ? { name: f.groupName.trim(), description: f.groupDescription.trim() } : undefined, contractGroupMemberships: memberships };
 }
 
+function nameChecked() {
+  if (!nameCheck) return '';
+  if (nameCheck.error) return `<p class="dh-notice dh-notice--error">${esc(nameCheck.error)}</p>`;
+  const r = nameCheck.result;
+  const verdict = r.problems.length ? 'cannot be registered now' : r.contested ? 'is a contested name: registering it enters a masternode vote' : 'is free and registers at once';
+  return `<div class="dh-notice dh-notice--${r.problems.length ? 'error' : r.contested ? 'warn' : 'info'}"><p><strong>${esc(r.name)}</strong> ${verdict}.</p><ul>${[...r.problems, ...r.lines].map((l) => `<li>${esc(l)}</li>`).join('')}</ul></div>`;
+}
+
 function newProposal(id) {
   const k = KINDS[kind];
   const field = (name, label, help = '', attrs = '', mono = false) => `<div class="dh-field"><label class="dh-field__label" for="np-${name}">${label}</label><input class="dh-input${mono ? ' dh-input--mono' : ''}" id="np-${name}" name="${name}" ${attrs}>${help ? `<p class="dh-field__help">${help}</p>` : ''}</div>`;
@@ -727,6 +758,8 @@ function newProposal(id) {
     document: field('contractId', 'Contract id', '', 'required autocomplete="off" spellcheck="false"') + field('documentType', 'Document type', '', 'required autocomplete="off"')
       + `<div class="dh-field"><label class="dh-field__label" for="np-action">Change</label><select class="dh-select" id="np-action" name="action"><option value="create">Create a document</option><option value="replace">Replace a document</option><option value="delete">Delete a document</option></select></div>`
       + field('documentId', 'Document id', 'Only for replace and delete.', 'autocomplete="off" spellcheck="false"') + area('properties', 'Document fields (JSON)', '', '{"message": "hello"}'),
+    'dpns-name': field('label', 'Username', 'Without <code>.dash</code>: 3 to 63 letters, digits and hyphens. Names are stored lowercase, with o read as 0 and i and l as 1. A name that is then 3 to 19 characters of a-z, 0, 1 and - is contested: masternodes vote on who gets it, and entering costs a fund that is not returned.', 'required autocomplete="off" autocapitalize="off" spellcheck="false" maxlength="68"', true)
+      + `<div class="dh-actions"><button type="button" class="dh-btn" data-action="check-name">Check this name</button></div>${nameChecked()}`,
     'contract-create': area('contract', 'Contract (JSON)', 'The document schemas, a full contract with <code>documentSchemas</code>, or a contract plan (<code>"type": "contract-create"</code> with <code>expected</code> ids), which pins the nonce, groups and resulting ids and is refused unless they match exactly.', '{"note": {"type": "object", ...}}')
       + `<details class="dh-disclosure" id="d-groups"><summary><span>Contract groups <span class="dh-field__optional">optional</span></span></summary>
         <p class="dh-field__help">A contract can join groups only when it is created. A plan file carries its own groups; leave these empty with one.</p>
@@ -824,17 +857,18 @@ function sentBefore(r) {
 }
 
 function reviewDialog(r, offerSign) {
-  const title = titleOf(r.intent?.type);
+  const title = `${titleOf(r.intent?.type)}${nameTag(r.intent)}`;
   showDialog(`
     <header class="dlg__head"><h2 class="dlg__title">${esc(title)}</h2><span class="dh-badge dlg__net">${esc(platform.label ?? '')}</span>${r.status === 'executed' ? '<span class="dh-badge dh-badge--good">already done</span>' : r.ok ? '<span class="dh-badge dh-badge--info">matches the proposal</span>' : '<span class="dh-badge dh-badge--bad">do not sign</span>'}</header>
     <p class="dlg__lede">Proposed by ${esc(r.proposer)}${r.proposal?.note ? `, with the note "${esc(r.proposal.note)}"` : ''}.</p>
     ${r.ok ? '<p class="checked-line"><span class="dh-badge dh-badge--info">checked</span> Your page rebuilt this transaction and it matches the proposal; details below.</p>' : ''}
     ${r.attention?.length ? `<div class="dh-notice dh-notice--warn"><p><strong>This puts keys under a group's control.</strong> Check who holds them:</p><pre>${esc(r.attention.join('\n'))}</pre></div>` : ''}
     ${r.contractGroups?.length ? `<div class="dh-notice dh-notice--warn"><p><strong>This contract create changes contract groups.</strong> A contract's groups are fixed when it is created. Check each one:</p><ul>${r.contractGroups.map((l) => `<li>${esc(l)}</li>`).join('')}</ul></div>` : ''}
-    ${r.warnings.length ? `<div class="dh-notice dh-notice--info"><ul>${r.warnings.map((p) => `<li>${esc(p)}</li>`).join('')}</ul></div>` : ''}
+    ${r.warnings.length || r.notes?.length ? `<div class="dh-notice dh-notice--info"><ul>${[...(r.notes ?? []), ...r.warnings].map((p) => `<li>${esc(p)}</li>`).join('')}</ul></div>` : ''}
     ${offerSign && r.ok && r.intent?.recipientId ? sentBefore(r) : ''}
     ${offerSign && r.ok && typeof r.intent?.amount === 'string' ? `<div class="confirm"><p>Before you sign, check with another member, not only ${esc(r.proposer)}, that the group agreed to send <strong>${esc(dashOfCredits(r.intent.amount))} ${esc(platform.unit ?? unit(identity()?.network))}</strong>${share(r.intent.amount, r.intent.identityId)} to:</p><p class="recipient"><code>${esc(chunked(r.intent.recipientId ?? r.intent.outputAddress))}</code></p></div>` : ''}
     ${facts(r.intent, { full: true, derived: r.proposal?.derived }) || `<ul class="proposal__summary">${r.summary.map((l) => `<li>${esc(l)}</li>`).join('')}</ul>`}
+    ${r.intent?.type === 'dpns-name' ? `<ul class="proposal__summary">${r.summary.slice(1).map((l) => `<li>${esc(l)}</li>`).join('')}</ul>` : ''}
     ${r.ok ? `<div class="checks"><p><strong>What your page checked</strong></p><ul>
       <li>It rebuilt the transaction from the proposal above, and the bytes to sign are exactly those.</li>
       <li>The signing key is the group's own key, with the level Platform requires for this.</li>
@@ -844,7 +878,7 @@ function reviewDialog(r, offerSign) {
     ${r.problems.length ? `<div class="dh-notice dh-notice--error"><p><strong>Why not to sign</strong></p><ul>${r.problems.map((p) => `<li>${esc(p)}</li>`).join('')}</ul></div>` : ''}
     <details class="dh-disclosure"><summary><span>The exact transaction your share signs (${esc(r.decoded?.action ?? 'decoded')})</span></summary><pre>${esc(JSON.stringify(r.decoded?.json, null, 2))}</pre></details>
     <details class="dh-disclosure"><summary><span>The proposal as written</span></summary><pre>${esc(JSON.stringify(r.intent, null, 2))}</pre></details>
-    ${offerSign && r.ok && isMainnet(r.proposal?.network) ? mainnetGate(typeof r.intent?.amount === 'string' ? `Your signature lets the group send ${esc(dashOfCredits(r.intent.amount))} DASH to <code>${esc(r.intent.recipientId ?? r.intent.outputAddress ?? '')}</code>.` : r.intent?.type === 'identity-create' ? 'Your signature lets the funder create the group\'s identity on Mainnet from their asset lock.' : 'Your signature authorises this change to the group\'s Mainnet identity.', expectOf(r.intent)) : ''}
+    ${offerSign && r.ok && isMainnet(r.proposal?.network) ? mainnetGate(typeof r.intent?.amount === 'string' ? `Your signature lets the group send ${esc(dashOfCredits(r.intent.amount))} DASH to <code>${esc(r.intent.recipientId ?? r.intent.outputAddress ?? '')}</code>.` : r.intent?.type === 'identity-create' ? 'Your signature lets the funder create the group\'s identity on Mainnet from their asset lock.' : r.intent?.contestFund !== undefined ? `Your signature lets the group enter the contest for <strong>${esc(r.intent.label)}.dash</strong> and pay up to ${esc(dashOfCredits(r.intent.contestFund))} DASH into it.` : 'Your signature authorises this change to the group\'s Mainnet identity.', expectOf(r.intent)) : ''}
     ${offerSign && r.ok ? `<form class="reject" id="form-reject" data-form="reject" data-id="${esc(r.id)}" hidden><div class="dh-field"><label class="dh-field__label" for="reject-reason">Why are you rejecting it?</label><input class="dh-input" id="reject-reason" name="reason" required></div><div class="dh-actions"><button class="dh-btn dh-btn--destructive">Reject proposal</button></div></form>` : ''}
     <div class="dh-actions dh-actions--end dlg__foot">
       ${offerSign ? '<button class="dh-btn dh-btn--quiet" data-action="show-reject">Reject…</button>' : ''}
@@ -880,6 +914,7 @@ const broadcast = (id, mainnet = false) => act('Broadcast', async () => {
   if (!r.ok && r.unknown) throw Object.assign(new Error('Outcome unknown. Do not propose it again; see the proposal for what to do.'), { quiet: true });
   if (!r.ok) throw new Error(r.error);
   if (idInfo) idInfo.readAt = 0;
+  if (r.next && !r.next.ok) throw Object.assign(new Error(r.next.unknown ? 'Step 1 is on Platform. The outcome of step 2 is unknown; see that proposal for what to do.' : `Step 1 is on Platform, but step 2 was not sent: ${r.next.error}`), { quiet: true });
   return r;
 }, { pending: 'Combining the signatures and sending the transaction to Platform, then checking it arrived. This can take a few minutes…', done: 'Done on Platform' });
 
@@ -975,6 +1010,7 @@ document.addEventListener('submit', async (e) => {
       }
       try {
         if (kind === 'contract-create') Object.assign(args, groupArgs(f, Boolean(args.plan)));
+        if (kind === 'dpns-name') args.label = f.label.trim();
         if (kind === 'credit-transfer') Object.assign(args, { recipientId: f.recipientId.trim(), amount: creditsOf(f.amount) });
         if (kind === 'credit-withdrawal') Object.assign(args, { toAddress: f.toAddress.trim(), amount: creditsOf(f.amount) });
       } catch (err) {
@@ -982,7 +1018,7 @@ document.addEventListener('submit', async (e) => {
         return;
       }
       if (kind === 'identity-update') Object.assign(args, { addKeys: f.addKeys.split(',').map((x) => x.trim()).filter(Boolean).map((x) => { const [cid, slot] = x.split('/'); return { cid, slot }; }), disableKeyIds: f.disableKeyIds.split(',').map((x) => x.trim()).filter(Boolean).map(Number) });
-      act('Propose', () => api('POST', '/api/propose', { kind, args }), { done: 'Proposed. The others see it now.' }).then((out) => { if (out) view = 'proposals'; });
+      act('Propose', () => api('POST', '/api/propose', { kind, args }), { pending: kind === 'dpns-name' ? 'Checking the name on Platform and proposing it…' : undefined, done: kind === 'dpns-name' ? 'Proposed. Sign both steps; broadcasting step 1 sends step 2 after it.' : 'Proposed. The others see it now.' }).then((out) => { if (out) { view = 'proposals'; nameCheck = null; } });
       break;
     }
     case 'topup': {
@@ -1079,7 +1115,16 @@ document.addEventListener('click', (e) => {
       break;
     }
     case 'cancel-new': view = 'proposals'; render(); break;
-    case 'kind': kind = b.dataset.kind; picked = true; render(); $('#form-propose input:not([type=hidden])')?.focus(); break;
+    case 'check-name': {
+      const label = $('#np-label')?.value.trim() ?? '';
+      if (!label) { say('Enter a name first', 'bad'); break; }
+      act('Check the name', async () => {
+        nameCheck = null;
+        nameCheck = await api('GET', '/api/name', { identityId: identity()?.identityId, label }).then((result) => ({ result }), (e) => ({ error: e.message }));
+      }, { pending: 'Checking the name on Platform…', done: 'Checked' });
+      break;
+    }
+    case 'kind': kind = b.dataset.kind; picked = true; nameCheck = null; render(); $('#form-propose input:not([type=hidden])')?.focus(); break;
     case 'change-kind': picked = false; render(); break;
     case 'read-identity': act('Read from Platform', async () => {
       const r = await api('GET', '/api/identity', { identityId: b.dataset.id });
@@ -1101,7 +1146,7 @@ document.addEventListener('click', (e) => {
       const expect = expectOf(p?.intent);
       showDialog(`<header class="dlg__head"><h2 class="dlg__title">${p?.intent?.type === 'identity-create' ? 'Create the identity on Mainnet' : 'Send on Mainnet'}</h2></header>
         ${facts(p?.intent, { full: true })}
-        ${mainnetGate(typeof p?.intent?.amount === 'string' ? `This sends ${esc(expect)} DASH to <code>${esc(p.intent.recipientId ?? p.intent.outputAddress ?? '')}</code>.` : p?.intent?.type === 'identity-create' ? 'This creates the group\'s identity on Mainnet and uses up your asset lock.' : 'This broadcasts the signed change on Mainnet.', expect)}
+        ${mainnetGate(typeof p?.intent?.amount === 'string' ? `This sends ${esc(expect)} DASH to <code>${esc(p.intent.recipientId ?? p.intent.outputAddress ?? '')}</code>.` : p?.intent?.type === 'identity-create' ? 'This creates the group\'s identity on Mainnet and uses up your asset lock.' : p?.intent?.step === 'preorder' ? `This broadcasts the preorder of <strong>${esc(p.intent.label)}.dash</strong> on Mainnet, and then step 2 if it is signed.` : 'This broadcasts the signed change on Mainnet.', expect)}
         <div class="dh-actions dh-actions--end dlg__foot"><button class="dh-btn" data-action="close">Not now</button><button class="dh-btn dh-btn--destructive" data-action="execute-confirmed" data-network="${esc(p?.network ?? '')}" data-id="${esc(b.dataset.id)}" data-expect="${esc(expect)}">Send on Mainnet</button></div>`);
       break;
     }

@@ -27,6 +27,7 @@ export function routes(session) {
     'GET /api/topup-lock': async (b) => session.reusableTopUpLock(b.network ?? 'testnet', Number(b.duffs)),
     'GET /api/identity': async (b) => session.showIdentity(b.identityId),
     'POST /api/propose': async (b) => session.prepare(b.kind, b.args ?? {}),
+    'GET /api/name': async (b) => session.checkName({ identityId: b.identityId, label: b.label }),
     'GET /api/review': async (b) => session.review(b.id),
     'POST /api/approve': async (b) => session.approve(b.id, { confirm: async () => true, acknowledgeKeys: b.acknowledgeKeys === true, acknowledgeGroups: b.acknowledgeGroups === true, confirmMainnet: b.confirmMainnet === true }),
     'POST /api/reject': async (b) => session.reject(b.id, b.reason ?? ''),

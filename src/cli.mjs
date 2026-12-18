@@ -43,6 +43,10 @@ An optional BIP39 passphrase comes from DTI_PASSPHRASE or --passphrase-file.
        refused unless the identity's next nonce and the rebuilt ids match it exactly
   dti propose contract-update --contract ID --schema FILE [--signer critical]
   dti propose document --contract ID --type T --action create|replace|delete [--data JSON] [--id DOC] [--signer high]
+  dti propose dpns-name --label NAME [--signer high] [--check]
+       register the username NAME.dash for the identity: checks the name is valid and free and the balance covers
+       it, says whether it is contested, and proposes both steps (preorder, then domain). Sign both; executing
+       step 1 sends step 2 after it. --check only reports and proposes nothing
   dti propose transfer --to ID --amount CREDITS [--signer transfer]
   dti propose withdraw --to-address ADDR --amount CREDITS [--signer transfer]
   dti propose update-identity [--add CID/SLOT,..] [--disable KEYID,..] [--signer master]
@@ -70,7 +74,7 @@ const OPTIONS = {
   signer: { type: 'string' }, to: { type: 'string' }, 'to-address': { type: 'string' }, amount: { type: 'string' },
   add: { type: 'string' }, disable: { type: 'string' }, 'fee-increase': { type: 'string' }, note: { type: 'string' },
   reason: { type: 'string' }, port: { type: 'string' }, host: { type: 'string' }, dir: { type: 'string' },
-  plan: { type: 'string' }, 'group-name': { type: 'string' }, 'group-description': { type: 'string' }, 'join-group': { type: 'string' }, 'accept-contract-groups': { type: 'boolean' },
+  check: { type: 'boolean' }, plan: { type: 'string' }, 'group-name': { type: 'string' }, 'group-description': { type: 'string' }, 'join-group': { type: 'string' }, 'accept-contract-groups': { type: 'boolean' },
   'confirm-mainnet': { type: 'boolean' }, 'accept-new-keys': { type: 'boolean' }, 'mnemonic-file': { type: 'string' }, 'passphrase-file': { type: 'string' }, offline: { type: 'boolean' }, limits: { type: 'boolean' }, help: { type: 'boolean', short: 'h' },
 };
 
@@ -123,6 +127,7 @@ const confirmApproval = (yes) => async (report) => {
   console.error(`\nThe exact transition (${report.decoded?.action}):\n${JSON.stringify(report.decoded?.json, jsonReplacer, 2)}`);
   for (const a of report.attention) console.error(`\n  ATTENTION: ${a}`);
   for (const g of report.contractGroups ?? []) console.error(`\n  CONTRACT GROUP: ${g}`);
+  for (const n of report.notes ?? []) console.error(`  note: ${n}`);
   for (const w of report.warnings) console.error(`  warning: ${w}`);
   return yes || (await ask('Sign? [y/N] ')).toLowerCase() === 'y';
 };
@@ -211,6 +216,7 @@ export async function main(argv) {
         case 'contract-create': return print(await s.prepare('contract-create', { ...c, signer: v.signer ?? 'critical', ...contractCreateArgs(v) }), true);
         case 'contract-update': return print(await s.prepare('contract-update', { ...c, signer: v.signer ?? 'critical', contractId: v.contract, contract: contractFromFile(v.schema) }), true);
         case 'document': return print(await s.prepare('document', { ...c, signer: v.signer ?? 'high', contractId: v.contract, documentType: v.type, action: v.action, properties: v.data ? JSON.parse(v.data) : undefined, documentId: v.id }), true);
+        case 'dpns-name': return print(v.check ? await s.checkName({ identityId: v.identity, label: v.label ?? arg }) : await s.prepare('dpns-name', { ...c, signer: v.signer ?? 'high', label: v.label ?? arg }), true);
         case 'transfer': return print(await s.prepare('credit-transfer', { ...c, signer: v.signer ?? 'transfer', recipientId: v.to, amount: BigInt(v.amount) }), true);
         case 'withdraw': return print(await s.prepare('credit-withdrawal', { ...c, signer: v.signer ?? 'transfer', toAddress: v['to-address'], amount: BigInt(v.amount) }), true);
         case 'update-identity': return print(await s.prepare('identity-update', { ...c, signer: v.signer ?? 'master', addKeys: list(v.add).map((x) => { const [cid, slot] = x.split('/'); return { cid, slot }; }), disableKeyIds: list(v.disable).map(Number) }), true);
